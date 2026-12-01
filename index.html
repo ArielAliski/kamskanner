@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b1220">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Scanner">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icons/icon-180.png">
+<link rel="stylesheet" href="style.css">
+<title>Scanner</title>
+</head>
+<body>
+
+<div id="toast" role="status"></div>
+<div id="busy" hidden><div class="spinner"></div><div id="busyText">Working…</div></div>
+
+<!-- LIBRARY -->
+<section id="view-library" class="view">
+  <header class="bar">
+    <h1>Scans</h1>
+    <button id="btnNew" class="primary">＋ Scan</button>
+  </header>
+  <div class="scroll">
+    <div id="installTip" class="tip" hidden>
+      Tip: tap <b>Share</b> in Safari, then <b>Add to Home Screen</b>. Installed apps keep your scans safer and work offline.
+      <button id="tipClose" class="link">Dismiss</button>
+    </div>
+    <div id="docList" class="list"></div>
+    <div id="emptyLib" class="empty" hidden>No scans yet.<br>Tap “＋ Scan” to start.</div>
+  </div>
+</section>
+
+<!-- CAMERA -->
+<section id="view-camera" class="view dark" hidden>
+  <video id="video" playsinline muted autoplay></video>
+  <div id="camHint" class="hint" hidden></div>
+  <div id="camError" class="camerror" hidden>
+    <p id="camErrorText"></p>
+    <button id="btnNative" class="primary">Use the iPhone camera app</button>
+  </div>
+  <div class="camctl">
+    <button id="btnImport" class="ghost">Import</button>
+    <button id="btnShutter" class="shutter" aria-label="Capture"></button>
+    <button id="btnCamDone" class="ghost">Done</button>
+  </div>
+</section>
+
+<!-- EDIT (crop + filter) -->
+<section id="view-edit" class="view dark" hidden>
+  <header class="bar dark">
+    <button id="editCancel" class="ghost">Cancel</button>
+    <div id="editTitle" class="title">Adjust corners</div>
+    <button id="editNext" class="primary">Next ›</button>
+  </header>
+  <div id="editStage">
+    <canvas id="cropCanvas"></canvas>
+    <canvas id="previewCanvas" hidden></canvas>
+  </div>
+  <div id="cropTools" class="tools">
+    <button id="btnAuto" class="ghost">Auto-detect</button>
+    <button id="btnFull" class="ghost">Full image</button>
+  </div>
+  <div id="filterTools" class="tools" hidden>
+    <button id="btnBackCrop" class="ghost">‹ Crop</button>
+    <div class="chips">
+      <button class="chip" data-filter="original">Original</button>
+      <button class="chip" data-filter="natural">Natural</button>
+      <button class="chip" data-filter="gray">Gray</button>
+      <button class="chip" data-filter="bw">B&amp;W</button>
+    </div>
+    <button id="btnEditRotate" class="ghost">⟳</button>
+  </div>
+</section>
+
+<!-- PAGES -->
+<section id="view-pages" class="view" hidden>
+  <header class="bar">
+    <button id="pagesBack" class="link">‹ Scans</button>
+    <button id="btnExport" class="primary">PDF</button>
+  </header>
+  <input id="docName" class="docname" type="text" autocomplete="off" aria-label="Scan name">
+  <div class="scroll">
+    <div id="pageGrid" class="grid"></div>
+  </div>
+  <div class="bottombar">
+    <button id="btnAddPage" class="primary">＋ Add page</button>
+    <button id="btnDeleteDoc" class="danger">Delete scan</button>
+  </div>
+</section>
+
+<!-- SHEET (export / viewer) -->
+<div id="modal" class="modal" hidden><div id="sheet" class="sheet"></div></div>
+
+<input id="fileImport" type="file" accept="image/*" multiple hidden>
+<input id="fileNative" type="file" accept="image/*" capture="environment" hidden>
+
+<script src="lib/jspdf.umd.min.js"></script>
+<script src="cvops.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
