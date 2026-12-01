@@ -55,6 +55,8 @@
 <section id="view-camera" class="view dark" hidden>
   <video id="video" playsinline muted autoplay></video>
   <div id="camHint" class="hint" hidden></div>
+  <div id="focusRing" class="focusring" hidden></div>
+  <button id="btnTorch" class="torch" hidden aria-label="Light" aria-pressed="false">💡 Light</button>
   <button id="camTap" class="camtap" hidden>Tap to start camera</button>
   <div id="camError" class="camerror" hidden>
     <p id="camErrorText"></p>
@@ -86,6 +88,9 @@
     <button id="btnBackCrop" class="ghost">‹ Crop</button>
     <div class="chips">
       <button class="chip" data-filter="original">Original</button>
+      <button class="chip" data-filter="noshadow">No Shadow</button>
+      <button class="chip" data-filter="clean">Clean</button>
+      <button class="chip" data-filter="vivid">Vivid</button>
       <button class="chip" data-filter="natural">Natural</button>
       <button class="chip" data-filter="gray">Gray</button>
       <button class="chip" data-filter="bw">B&amp;W</button>

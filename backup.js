@@ -15,7 +15,7 @@
   const FORMAT = 1;              // bump when backup.json changes incompatibly
   const NUDGE_MIN_SCANS = 3;     // banner when more than this many scans are not backed up…
   const NUDGE_MAX_DAYS = 7;      // …or the last backup is older than this (with at least one change)
-  const FILTERS = ['original', 'natural', 'gray', 'bw'];
+  const FILTERS = ['original', 'natural', 'noshadow', 'clean', 'vivid', 'gray', 'bw']; // keep in step with CVOps.FILTERS
 
   /* ---------- names ---------- */
   const pad2 = n => String(n).padStart(2, '0');

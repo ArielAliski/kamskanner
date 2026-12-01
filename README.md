@@ -2,7 +2,7 @@
 
 A personal document scanner that runs as an installable web app (PWA) on an iPhone. Photograph a page, flatten and clean it up, collect pages into a scan, and export a PDF. Everything stays on the device. There is no backend, no account and no build step.
 
-> **Status:** Phases 1 and 2 are done (capture, crop, filters, multi-page, PDF export, local library). v2 work (`INSTRUCTIONS_v2.md`): tasks 1–3 done in release `scanner-v2` (camera preview fix + debug panel, backup/restore + data-loss protection, image export). Next: better edge detection, live scanning, rebrand to KamSkanner, then OCR (see [Roadmap](#9-roadmap)).
+> **Status:** Phases 1 and 2 are done (capture, crop, filters, multi-page, PDF export, local library). v2 work (`INSTRUCTIONS_v2.md`): tasks 1–3 done in release `scanner-v2` (camera preview fix + debug panel, backup/restore + data-loss protection, image export); `scanner-v3` adds the camera light (torch), tap-to-focus and the No Shadow / Clean / Vivid looks. Next: better edge detection, live scanning, rebrand to KamSkanner, then OCR (see [Roadmap](#9-roadmap)).
 
 ---
 
@@ -45,7 +45,8 @@ Decisions that should not be changed lightly:
 │   └── fflate.min.js       fflate 0.8.3 (npm: fflate, umd build); only used to inflate re-compressed backups
 ├── tests/
 │   ├── test_ops.js         Node test for cvops.js (see Testing)
-│   └── test_backup.js      Node test for backup.js (no install needed)
+│   ├── test_backup.js      Node test for backup.js (no install needed)
+│   └── filter_preview.js   Dev tool: renders every look on a folder of photos into tests/out/ (needs sharp)
 ├── README.md               This file (developer documentation)
 └── CLAUDE.md               Short pointer for Claude Code
 ```
@@ -66,7 +67,7 @@ Script load order in `index.html` matters: `debug.js` → `lib/jspdf.umd.min.js`
 The service worker caches files **cache-first**, so changed files will not show up on the phone until the cache name changes.
 
 1. Edit files.
-2. In `sw.js`, bump `const CACHE = 'scanner-v2'` to `scanner-v3`, and so on. Also update `APP_VERSION` at the top of `app.js` (it is written into backups and shown in Settings).
+2. In `sw.js`, bump `const CACHE = 'scanner-v3'` to `scanner-v4`, and so on. Also update `APP_VERSION` at the top of `app.js` (it is written into backups and shown in Settings).
 3. If you add a file the app needs offline, add it to `SHELL` (or `BIG`) in `sw.js`.
 4. Commit and push. Wait for the Pages deploy (about 1 minute).
 5. On the phone, open the app, close it fully (swipe away) and open it again. The new worker installs and takes over; one more reload may be needed.
@@ -82,10 +83,12 @@ npx serve .          # or: python -m http.server 8000
 ### Testing
 `tests/test_ops.js` exercises `cvops.js` in Node using a synthetic skewed page (detect corners, warp, all filters, blank image returns null):
 ```bash
-npm i -D @techstark/opencv-js
+npm i --no-save @techstark/opencv-js     # node_modules is gitignored
 node tests/test_ops.js
 ```
-Expected: corner error under about 3 px, all filters print a size, blank image gives `null`, and `OK` at the end.
+Expected: corner error under about 3 px, every look prints a size, the shadow test reports white paper on both sides with dark ink, the WASM heap doesn't grow over 105 filter runs (Mat leak check), blank image gives `null`, and `OK` at the end.
+
+To judge looks by eye on real photos: `npm i --no-save sharp`, then `node tests/filter_preview.js examples --shadow` (the optional `--shadow` adds a synthetic shadow and warm tint first). It writes one comparison sheet per photo to `tests/out/` (gitignored). The `examples/` folder holds real scans with personal data and is gitignored too.
 
 `tests/test_backup.js` covers `backup.js` (file names, manifest build/parse and repair, nudge thresholds, CRC32, ZIP write/read including UTF-8 names, deflated ZIPs, truncated/corrupt files, full round trip). It needs nothing installed:
 ```bash
@@ -146,7 +149,7 @@ There are no automated UI tests; UI changes must be checked on a real iPhone. Fo
 1. Library → **＋ Scan** → `openCamera()` (this is the only place camera permission is requested).
 2. **Shutter** → frame drawn to canvas (≤ 2800 px) → JPEG blob → `startEdit(blob)`.
 3. **Edit, crop mode:** `autoDetect()` runs on a 600 px downscaled copy. The user can drag the corners, tap **Auto-detect** or **Full image**. **Next ›** runs `toFilter()`.
-4. **Edit, filter mode:** `toFilter()` warps the page to a flat rectangle (≤ 2400 px), then the user picks Original, Natural, Gray or B&W, and can rotate with ⟳. **Save page** runs `finishEdit()`.
+4. **Edit, filter mode:** `toFilter()` warps the page to a flat rectangle (≤ 2400 px), then the user picks a look (Original, No Shadow, Clean, Vivid, Natural, Gray, B&W; the chip row scrolls sideways), and can rotate with ⟳. The last look used is the default for the next page. **Save page** runs `finishEdit()`.
 5. `finishEdit()` encodes the result as JPEG (quality 0.88), builds the page object, pushes it to `S.doc` (creating the doc if needed), and calls `persist()`.
 6. `afterEdit()` routes by `S.origin`: next queued import, or back to the camera, or the pages view.
 7. **Done** on the camera → pages view (or library if no page was saved). If pages were added in this session and the setting is on, the **"Saved in the app. Save a PDF copy to Files?"** sheet opens. The PDF is built in the background while the sheet is open (last used size/quality); the button stays disabled ("Preparing…") until it is ready, so the tap itself only calls `navigator.share`.
@@ -207,7 +210,7 @@ Database `scanner`, version 1, two object stores (both `keyPath: 'id'`):
   id,            // unique string
   src,           // Blob: original photo, JPEG, <= 2800 px (kept for lossless re-editing)
   corners,       // [[x,y] x4], normalised 0..1, TL,TR,BR,BL
-  filter,        // 'original' | 'natural' | 'gray' | 'bw'
+  filter,        // 'original' | 'natural' | 'noshadow' | 'clean' | 'vivid' | 'gray' | 'bw' (CVOps.FILTERS; backup.js keeps its own copy)
   rot,           // 0 | 90 | 180 | 270 (rotation already baked into `out`)
   out,           // Blob: final processed page, JPEG q0.88 (what the PDF is built from)
   w, h,          // pixel size of `out`
@@ -235,7 +238,7 @@ All functions take OpenCV (`cv`) first, then RGBA bytes (`Uint8ClampedArray`), w
 |---|---|
 | `detectCorners(cv, rgba, w, h)` | Grayscale → blur → Canny → dilate → `findContours`. Picks the largest convex 4-point contour covering 15% to 98% of the image. Fallback: `minAreaRect` of the biggest contour (over 20%). Returns 4 normalised corners (TL, TR, BR, BL) or `null`. Intended for a downscaled image (about 600 px). |
 | `warp(cv, rgba, w, h, corners, maxDim)` | Perspective-transforms the quad to a rectangle. Output size comes from the longest opposite edges, capped so the longest side ≤ `maxDim` (never upscales). |
-| `filter(cv, rgba, w, h, name)` | `natural`: `convertScaleAbs(1.15, 6)`. `gray`: grayscale + min/max normalise. `bw`: grayscale → 3×3 blur → adaptive Gaussian threshold (block size ≈ min(w,h)/30, forced odd and ≥ 15; C = 12). Any other name returns a copy. |
+| `filter(cv, rgba, w, h, name)` | Shadow removal (`noshadow`, `clean`, `vivid`) is background normalisation: per channel, shrink to ≤ 500 px, dilate with an ellipse of ~1/45 of the size (the paper grows over the ink, so text disappears), median blur, enlarge, then `divide(channel, background, 255)`. `noshadow`: on R, G, B, then levels 0–245 (paper to pure white). `clean`: on gray, then levels from the 0.5th percentile (capped at 120) to 225 with gamma 0.75 (photocopy look, faded thermal print turns dark). `vivid`: `noshadow` + levels 25–240, gamma 0.85, saturation × 1.45. `natural`: `convertScaleAbs(1.15, 6)`. `gray`: grayscale + min/max normalise. `bw`: grayscale → 3×3 blur → adaptive Gaussian threshold (block size ≈ min(w,h)/30, forced odd and ≥ 15; C = 12). Any other name returns a copy. |
 | `orderPoints(pts)` | Sorts 4 `{x,y}` points into TL, TR, BR, BL. |
 
 ### 7.1b `backup.js`: `window.Backup` (also `module.exports` for Node)
@@ -262,6 +265,7 @@ Always records `error`, `unhandledrejection`, `console.error/warn` (last 150 lin
 | Storage | `DB.listDocs / countDocs / getData / save / verify / remove / getApp / putApp`, `persist()` (updates metadata, saves, verifies; returns true/false), `noteDocCount`, `requestPersist`, `loadBackupState / saveBackupState` |
 | OpenCV | `loadCV()`: lazy, memoised, retried on failure |
 | Views | `show(name)` (also stops the camera unless going to camera or edit), `openLibrary` (also banner / loss panel / last backup), `openDoc`, `openCamera`, `openPages` |
+| Camera controls | `camTrack`, `camCaps` (`getCapabilities()`), `applyCam(extra, torchOn)` (always sends size + torch + extra, because `applyConstraints` replaces the whole set), `setupCameraControls` (shows 💡 Light only if `torch` is supported, re-applies the saved state), `toggleTorch`, `focusAt`/`onVideoTap` (maps the tap through `object-fit: contain`, ignores the black bars, shows a ring, sends `pointsOfInterest` + `focusMode` single-shot (back to continuous after 4 s) or re-applies continuous) |
 | Camera | `openCamera` (guarded) → `startCamera`, `attachVideo` (muted + playsinline, waits for `loadedmetadata`, `play()`, shows "Tap to start camera" if it rejects), `stopCamera`, `camError`, `startLightMeter`, `shutter`, `startFromFile`, `cameraStatus` (debug panel); `visibilitychange` re-attaches or restarts the camera |
 | Edit | `startEdit`, `setEditMode`, `autoDetect`, `layoutCrop`, `drawCrop`, `cornerPx`, drag handler (IIFE `wireCropDrag`), `toFilter`, `applyFilter`, `fitPreview`, `finishEdit`, `afterEdit` |
 | Pages | `renderGrid`, `pageAction(i, action)` (left, right, rot, edit, del, view), `viewPage` (with Share page) |
@@ -271,7 +275,7 @@ Always records `error`, `unhandledrejection`, `console.error/warn` (last 150 lin
 | Backup | `exclusive(fn)`, `makeBackup`, `restoreBackup(file)`, `openSettings` |
 
 ### 7.3 Settings in `localStorage`
-Preferences (losing them is harmless): `scn_filter` (last filter used, default `natural`), `scn_pdfsize` (`a4`|`letter`|`fit`), `scn_pdfqual` (`high`|`med`|`low`, also used for JPG export), `scn_xkind` (`pdf`|`img`), `scn_imgfmt` (`jpg`|`png`), `scn_offerCopy` (`1` by default: offer a PDF copy after each scan), `scn_tipDismissed`, `scn_debug`.
+Preferences (losing them is harmless): `scn_filter` (last filter used, default `natural`), `scn_pdfsize` (`a4`|`letter`|`fit`), `scn_pdfqual` (`high`|`med`|`low`, also used for JPG export), `scn_xkind` (`pdf`|`img`), `scn_imgfmt` (`jpg`|`png`), `scn_offerCopy` (`1` by default: offer a PDF copy after each scan), `scn_tipDismissed`, `scn_debug`, `scn_torch` (`1` = keep the camera light on whenever the camera is open).
 Data-safety markers: `scn_hadData`, `scn_docCount` (loss detection), `scn_lastBackupAt`, `scn_lastBackupCounts` (mirror of the `_app` record).
 
 ### 7.4 PDF export details (`buildPdf`)
@@ -324,8 +328,7 @@ Planned order (from the original feature list):
 
 ### Later ideas
 - (Now planned in `INSTRUCTIONS_v2.md` tasks 4–6: multi-strategy edge detection tuned on real photos, live overlay + auto-capture, KamSkanner rebrand.)
-- Better "Natural" filter with real shadow removal (background normalisation).
-- Torch toggle, page-by-page PDF re-order drag and drop.
+- Page-by-page PDF re-order drag and drop.
 - Multi-select export of several scans into one PDF.
 
 ---
@@ -345,7 +348,8 @@ Planned order (from the original feature list):
 - No folders, and the library is a flat list sorted by last change (Phase 4).
 - Backups are single ZIP files without ZIP64: at most 4 GB / 65,535 files (far beyond what an iPhone can build in memory anyway).
 - Edge detection is run after the shot, not live. It works best with a page on a contrasting surface; otherwise drag the corners.
-- The "Natural" filter is a simple contrast lift, not shadow removal.
+- The "Natural" filter is a simple contrast lift; use No Shadow / Clean for shadow removal. Hard-edged shadows can leave a faint halo.
+- Camera light and tap-to-focus depend on what iOS Safari exposes to web apps (`getCapabilities()`): the 💡 Light button is hidden when `torch` isn't available, and a focus tap only shows the ring when neither `focusMode` nor `pointsOfInterest` is. The debug panel's `caps:` line shows what the phone reports.
 - No in-app PDF preview; use the pages grid (tap a page to view it full size). iOS can't reliably embed multi-page PDFs in a page.
 - Re-edit always restarts from the original photo (`page.src`) using the saved `corners`, `filter` and `rot`, then regenerates `out`.
 - Not tested on devices other than the owner's iPhone. First real-device run may reveal small UI or camera bugs.

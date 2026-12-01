@@ -60,6 +60,12 @@ input, select { font: inherit; }
 .shutter { width: 74px; height: 74px; border-radius: 50%; background: #fff; border: 5px solid rgba(255,255,255,.45); background-clip: padding-box; padding: 0; }
 .hint { position: absolute; top: calc(var(--top) + 14px); left: 50%; transform: translateX(-50%); background: rgba(0,0,0,.65);
   padding: 8px 14px; border-radius: 20px; font-size: 14px; white-space: nowrap; z-index: 3; }
+.torch { position: absolute; top: calc(var(--top) + 12px); right: 14px; z-index: 3; background: rgba(0,0,0,.55); color: #fff;
+  border-radius: 20px; padding: 8px 14px; font-size: 14px; }
+.torch.on { background: #facc15; color: #111; font-weight: 600; }
+.focusring { position: absolute; z-index: 2; width: 74px; height: 74px; margin: -37px 0 0 -37px; border: 2px solid #facc15;
+  border-radius: 10px; pointer-events: none; animation: focuspulse .9s ease-out forwards; }
+@keyframes focuspulse { 0% { transform: scale(1.35); opacity: 1; } 60% { transform: scale(1); opacity: 1; } 100% { transform: scale(1); opacity: 0; } }
 .camtap { position: absolute; left: 50%; top: 45%; transform: translate(-50%, -50%); z-index: 4; background: var(--primary); color: #fff;
   font-weight: 600; padding: 16px 22px; border-radius: 14px; }
 .camerror { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
@@ -70,8 +76,11 @@ input, select { font: inherit; }
 #cropCanvas { position: absolute; inset: 0; touch-action: none; }
 #previewCanvas { background: #fff; box-shadow: 0 4px 24px rgba(0,0,0,.5); }
 .tools { display: flex; align-items: center; justify-content: center; gap: 10px; padding: 12px 14px calc(var(--bot) + 14px); }
-.chips { display: flex; gap: 6px; flex: 1; justify-content: center; }
-.chip { background: rgba(255,255,255,.12); color: #fff; padding: 9px 10px; font-size: 14px; }
+.tools > button { flex: none; }
+/* 7 looks don't fit on a phone: the chip row scrolls sideways */
+.chips { display: flex; gap: 6px; flex: 1; min-width: 0; overflow-x: auto; -webkit-overflow-scrolling: touch; scrollbar-width: none; }
+.chips::-webkit-scrollbar { display: none; }
+.chip { flex: none; white-space: nowrap; background: rgba(255,255,255,.12); color: #fff; padding: 9px 10px; font-size: 14px; }
 .chip.on { background: var(--primary); font-weight: 600; }
 
 /* pages */

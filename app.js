@@ -1,7 +1,7 @@
 'use strict';
 (() => {
   // Shown in backups and the settings sheet. Keep in step with CACHE in sw.js.
-  const APP_VERSION = 'v2';
+  const APP_VERSION = 'v3';
 
   /* ---------- tiny helpers ---------- */
   const $ = s => document.querySelector(s);
@@ -135,6 +135,9 @@
     meter: null,
     camPlay: '-',
     camStarting: false,
+    camSize: null,    // size constraints of the current stream
+    torchOK: false,   // the camera exposes a torch (light)
+    focusTimer: null,
     camLowRes: false, // full resolution stalled this session, so 1080p is used
     working: false,   // a backup or restore is running     // last video.play() outcome (shown in the debug panel)
     view: 'library',
@@ -174,6 +177,7 @@
     S.view = name;
     VIEWS.forEach(v => { $('#view-' + v).hidden = v !== name; });
     if (name !== 'camera' && name !== 'edit') stopCamera();
+    else if (name === 'edit' && S.torchOK && torchWanted()) applyCam({}, false); // no light while editing
     closeSheet();
   }
 
@@ -315,6 +319,7 @@
         // If it ever stalls the preview, attachVideo() falls back to 1080p for the rest of the session.
         const size = S.camLowRes ? { width: { ideal: 1920 }, height: { ideal: 1080 } }
           : { width: { ideal: 4032 }, height: { ideal: 3024 } };
+        S.camSize = size; // re-sent with every applyConstraints(), which replaces the whole constraint set
         stream = await navigator.mediaDevices.getUserMedia({
           video: { facingMode: { ideal: 'environment' }, ...size },
           audio: false,
@@ -342,6 +347,7 @@
       await startCamera();
       return;
     }
+    setupCameraControls();
     startLightMeter();
     loadCV().catch(() => {}); // warm up the engine while the user lines up the page
   }
@@ -367,6 +373,77 @@
       dbg('video.play() rejected', err);
       if (S.view === 'camera') $('#camTap').hidden = false;
     }
+  }
+
+  /* ---------- camera controls: torch (light) and tap-to-focus ----------
+     Both depend on what the browser exposes through track.getCapabilities(); the light button only appears
+     when `torch` is supported. The debug panel lists the capabilities. */
+  const camTrack = () => (S.stream ? S.stream.getVideoTracks()[0] : null);
+  function camCaps() {
+    const t = camTrack();
+    try { return (t && t.getCapabilities && t.getCapabilities()) || {}; } catch { return {}; }
+  }
+  const torchWanted = () => getSet('torch', '0') === '1';
+
+  // applyConstraints replaces all constraints, so always send size + torch state + the extra settings together.
+  async function applyCam(extra, torchOn) {
+    const t = camTrack(); if (!t || !t.applyConstraints) return false;
+    const adv = { ...extra };
+    if (S.torchOK) adv.torch = torchOn === undefined ? torchWanted() : torchOn;
+    if (!Object.keys(adv).length) return true;
+    try { await t.applyConstraints({ ...(S.camSize || {}), advanced: [adv] }); return true; }
+    catch (e) { dbg('applyConstraints failed', adv, e); return false; }
+  }
+
+  function setupCameraControls() {
+    const caps = camCaps();
+    S.torchOK = caps.torch === true || (Array.isArray(caps.torch) && caps.torch.includes(true));
+    $('#btnTorch').hidden = !S.torchOK;
+    syncTorchButton();
+    if (S.torchOK && torchWanted()) applyCam({});
+  }
+
+  function syncTorchButton() {
+    const on = S.torchOK && torchWanted(), b = $('#btnTorch');
+    b.classList.toggle('on', on); b.setAttribute('aria-pressed', String(on));
+    b.textContent = on ? '💡 Light on' : '💡 Light';
+  }
+
+  async function toggleTorch() {
+    const on = !torchWanted();
+    setSet('torch', on ? '1' : '0');
+    if (!await applyCam({})) { setSet('torch', on ? '0' : '1'); toast('Couldn’t switch the light'); }
+    syncTorchButton();
+  }
+
+  async function focusAt(nx, ny, px, py) {
+    const ring = $('#focusRing');
+    ring.hidden = true; void ring.offsetWidth; // restart the animation
+    ring.style.left = px + 'px'; ring.style.top = py + 'px'; ring.hidden = false;
+    const caps = camCaps();
+    const sup = (navigator.mediaDevices.getSupportedConstraints && navigator.mediaDevices.getSupportedConstraints()) || {};
+    const modes = caps.focusMode || [], extra = {};
+    if (sup.pointsOfInterest || caps.pointsOfInterest) extra.pointsOfInterest = [{ x: nx, y: ny }];
+    if (modes.includes('single-shot')) extra.focusMode = 'single-shot';
+    else if (modes.includes('continuous')) extra.focusMode = 'continuous'; // re-applying re-triggers autofocus
+    if ((caps.exposureMode || []).includes('continuous') && extra.pointsOfInterest) extra.exposureMode = 'continuous';
+    if (!Object.keys(extra).length) { dbg('tap-to-focus: not supported here (no focusMode/pointsOfInterest)'); return; }
+    await applyCam(extra);
+    if (extra.focusMode === 'single-shot' && modes.includes('continuous')) {
+      clearTimeout(S.focusTimer);
+      S.focusTimer = setTimeout(() => { if (S.view === 'camera') applyCam({ focusMode: 'continuous' }); }, 4000);
+    }
+  }
+
+  // Map a tap on the <video> (object-fit: contain) to normalised frame coordinates; taps on the black bars are ignored.
+  function onVideoTap(ev) {
+    const v = $('#video'); if (!v.videoWidth) return;
+    const r = v.getBoundingClientRect();
+    const s = Math.min(r.width / v.videoWidth, r.height / v.videoHeight);
+    const dw = v.videoWidth * s, dh = v.videoHeight * s;
+    const x = ev.clientX - r.left - (r.width - dw) / 2, y = ev.clientY - r.top - (r.height - dh) / 2;
+    if (x < 0 || y < 0 || x > dw || y > dh) return;
+    focusAt(x / dw, y / dh, ev.clientX - r.left, ev.clientY - r.top);
   }
 
   // Resolves true once the video has real frames, false after `ms`.
@@ -397,7 +474,10 @@
       for (let i = 0; i < d.length; i += 4) sum += 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
       const avg = sum / (d.length / 4);
       const hint = $('#camHint');
-      if (avg < 45) { hint.textContent = 'Too dark — find more light'; hint.hidden = false; }
+      if (avg < 45) {
+        hint.textContent = S.torchOK && !torchWanted() ? 'Too dark — tap 💡 Light' : 'Too dark — find more light';
+        hint.hidden = false;
+      }
       else hint.hidden = true;
     }, 900);
   }
@@ -436,6 +516,9 @@
       const st = t.getSettings ? t.getSettings() : {};
       s += `\ntrack: ${t.readyState} muted=${t.muted} enabled=${t.enabled} ${st.width}x${st.height} ` +
         `fps=${st.frameRate ? Math.round(st.frameRate) : '?'} facing=${st.facingMode || '?'}`;
+      const c = camCaps();
+      s += `\ncaps: torch=${JSON.stringify(c.torch)} focusMode=${JSON.stringify(c.focusMode)} ` +
+        `pointsOfInterest=${!!c.pointsOfInterest} zoom=${c.zoom ? c.zoom.max : '-'} · light ${torchWanted() ? 'on' : 'off'}`;
     } else s += '\ntrack: none';
     s += `\nrequested: ${S.camLowRes ? '1080p (fallback)' : '4032x3024'} · storage persisted: ${S.persisted}`;
     return s;
@@ -1122,6 +1205,8 @@
 
   $('#btnShutter').onclick = shutter;
   $('#camTap').onclick = attachVideo;
+  $('#btnTorch').onclick = toggleTorch;
+  $('#video').addEventListener('click', onVideoTap);
   $('#btnCamDone').onclick = () => {
     if (!S.doc || !S.doc.pages.length) { openLibrary(); return; }
     const offer = S.sessionAdded > 0 && getSet('offerCopy', '1') === '1';

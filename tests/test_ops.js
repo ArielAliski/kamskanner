@@ -23,11 +23,42 @@ const CVOps = require('../cvops.js');
   console.log('max corner error px:', maxErr.toFixed(1));
   const out = CVOps.warp(cv, buf, W, H, corners, 2400);
   console.log('warp size', out.width, out.height, 'bytes', out.data.length === out.width*out.height*4);
-  for (const f of ['natural','gray','bw','original']) {
+  for (const f of CVOps.FILTERS) {
     const r = CVOps.filter(cv, out.data, out.width, out.height, f);
     let sum=0, dark=0; for(let i=0;i<r.data.length;i+=4){sum+=r.data[i]; if(r.data[i]<100)dark++;}
     console.log(f, r.width+'x'+r.height, 'mean', (sum/(r.data.length/4)).toFixed(1), 'dark px', dark, 'alpha', r.data[3]);
+    if (r.width !== out.width || r.height !== out.height || r.data[3] !== 255) throw new Error(f + ': bad output');
   }
+
+  // Shadow removal: a white page with text lines, darkened by a strong left-to-right shadow and a warm tint.
+  // After 'noshadow'/'clean' the paper must be near-uniform white and the text must still be dark.
+  const PW = 800, PH = 1000, page = new Uint8ClampedArray(PW * PH * 4), isText = new Uint8Array(PW * PH);
+  for (let y = 0; y < PH; y++) for (let x = 0; x < PW; x++) {
+    const k = y * PW + x, txt = (y % 40 < 6) && x > 80 && x < 720 && (x % 50 < 38);
+    isText[k] = txt ? 1 : 0;
+    const shade = 0.35 + 0.65 * (x / PW), v = (txt ? 60 : 245) * shade;
+    page[k*4] = v; page[k*4+1] = v * 0.93; page[k*4+2] = v * 0.8; page[k*4+3] = 255;
+  }
+  for (const f of ['noshadow', 'clean', 'vivid']) {
+    const t1 = Date.now();
+    const r = CVOps.filter(cv, page, PW, PH, f);
+    const ms = Date.now() - t1;
+    // paper pixels well away from text: sample left (deep shadow) and right (lit) columns
+    const paper = side => { let s = 0, n = 0; for (let y = 20; y < PH; y += 40) for (let x = side; x < side + 40; x++) { const k=(y*PW+x)*4; s += (r.data[k]+r.data[k+1]+r.data[k+2])/3; n++; } return s / n; };
+    let ink = 0, inkN = 0; for (let k = 0; k < PW * PH; k++) if (isText[k]) { ink += r.data[k*4]; inkN++; }
+    const L = paper(10), R = paper(PW - 50), I = ink / inkN;
+    console.log(f, `paper left ${L.toFixed(0)} right ${R.toFixed(0)} ink ${I.toFixed(0)} ${ms}ms`);
+    if (L < 225 || R < 225 || Math.abs(L - R) > 15) throw new Error(f + ': shadow not removed');
+    if (I > 140) throw new Error(f + ': text lost');
+  }
+  // WASM leak check: repeated filtering must not keep growing the heap.
+  const heap = () => { const m = new cv.Mat(1, 1, cv.CV_8UC1); const n = m.data.buffer.byteLength; m.delete(); return n; };
+  for (let i = 0; i < 3; i++) for (const f of CVOps.FILTERS) CVOps.filter(cv, page, PW, PH, f); // warm up
+  const h0 = heap();
+  for (let i = 0; i < 15; i++) for (const f of CVOps.FILTERS) CVOps.filter(cv, page, PW, PH, f);
+  console.log('heap before/after 105 filter runs (MB):', (h0/1048576).toFixed(0), (heap()/1048576).toFixed(0));
+  if (heap() > h0) throw new Error('WASM heap grew: probable Mat leak');
+
   // blank image => should not crash, expect null
   const blank = new Uint8ClampedArray(W*H*4).fill(128);
   console.log('blank ->', CVOps.detectCorners(cv, blank, W, H));
