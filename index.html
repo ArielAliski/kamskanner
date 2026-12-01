@@ -21,7 +21,7 @@
 <!-- LIBRARY -->
 <section id="view-library" class="view">
   <header class="bar">
-    <h1>Scans</h1>
+    <h1 id="libTitle">Scans</h1>
     <button id="btnNew" class="primary">＋ Scan</button>
   </header>
   <div class="scroll">
@@ -29,8 +29,25 @@
       Tip: tap <b>Share</b> in Safari, then <b>Add to Home Screen</b>. Installed apps keep your scans safer and work offline.
       <button id="tipClose" class="link">Dismiss</button>
     </div>
+    <div id="lostPanel" class="lost" hidden>
+      <b>Your scans seem to be missing.</b>
+      <p>This app had scans before, but its storage is now empty. iPhone may have cleared it. If you have a backup, restore it now.</p>
+      <div class="row2"><button id="lostRestore" class="primary">Restore from backup</button><button id="lostDismiss">I deleted them</button></div>
+    </div>
+    <div id="backupBanner" class="banner" hidden>
+      <span id="backupBannerText"></span>
+      <button id="bannerBackup" class="primary">Back up now</button>
+    </div>
     <div id="docList" class="list"></div>
     <div id="emptyLib" class="empty" hidden>No scans yet.<br>Tap “＋ Scan” to start.</div>
+  </div>
+  <div class="libfoot">
+    <div id="lastBackup" class="lastbackup"></div>
+    <div class="libbtns">
+      <button id="btnBackup">Backup</button>
+      <button id="btnRestore">Restore</button>
+      <button id="btnSettings" aria-label="Settings and storage">Settings</button>
+    </div>
   </div>
 </section>
 
@@ -38,6 +55,7 @@
 <section id="view-camera" class="view dark" hidden>
   <video id="video" playsinline muted autoplay></video>
   <div id="camHint" class="hint" hidden></div>
+  <button id="camTap" class="camtap" hidden>Tap to start camera</button>
   <div id="camError" class="camerror" hidden>
     <p id="camErrorText"></p>
     <button id="btnNative" class="primary">Use the iPhone camera app</button>
@@ -80,7 +98,7 @@
 <section id="view-pages" class="view" hidden>
   <header class="bar">
     <button id="pagesBack" class="link">‹ Scans</button>
-    <button id="btnExport" class="primary">PDF</button>
+    <button id="btnExport" class="primary">Export</button>
   </header>
   <input id="docName" class="docname" type="text" autocomplete="off" aria-label="Scan name">
   <div class="scroll">
@@ -97,8 +115,12 @@
 
 <input id="fileImport" type="file" accept="image/*" multiple hidden>
 <input id="fileNative" type="file" accept="image/*" capture="environment" hidden>
+<input id="fileRestore" type="file" accept=".zip,application/zip,application/x-zip-compressed" hidden>
 
+<script src="debug.js"></script>
 <script src="lib/jspdf.umd.min.js"></script>
+<script src="lib/fflate.min.js"></script>
+<script src="backup.js"></script>
 <script src="cvops.js"></script>
 <script src="app.js"></script>
 </body>

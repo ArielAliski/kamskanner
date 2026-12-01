@@ -1,7 +1,8 @@
 // Bump CACHE when you change any file, so phones pick up the new version.
-const CACHE = 'scanner-v1';
-const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'cvops.js', 'manifest.webmanifest',
-  'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png', 'lib/jspdf.umd.min.js'];
+// Also update APP_VERSION in app.js.
+const CACHE = 'scanner-v2';
+const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'cvops.js', 'backup.js', 'debug.js', 'manifest.webmanifest',
+  'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png', 'lib/jspdf.umd.min.js', 'lib/fflate.min.js'];
 const BIG = ['lib/opencv.js'];
 
 self.addEventListener('install', e => {

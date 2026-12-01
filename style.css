@@ -16,7 +16,9 @@ button.link { background: none; color: var(--primary); padding: 8px 4px; font-we
 input, select { font: inherit; }
 
 .view { position: fixed; inset: 0; display: flex; flex-direction: column; background: var(--bg); }
-.view[hidden], .modal[hidden], #busy[hidden] { display: none !important; }
+/* The `hidden` attribute must always win. Classes that set `display` (e.g. .camerror, .tools) otherwise
+   override the browser's [hidden] rule, which left the camera error panel covering the live video. */
+[hidden] { display: none !important; }
 .view.dark { background: var(--dark); color: #fff; }
 .scroll { flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch; padding: 0 14px calc(var(--bot) + 14px); }
 
@@ -36,17 +38,32 @@ input, select { font: inherit; }
 .empty { text-align: center; color: var(--muted); padding: 80px 20px; }
 .tip { background: #dbeafe; color: #1e3a8a; border-radius: 12px; padding: 12px; margin-bottom: 12px; font-size: 14px; }
 .tip .link { display: block; margin-top: 4px; }
+.banner { display: flex; align-items: center; gap: 10px; background: #fef3c7; color: #78350f; border-radius: 12px; padding: 10px 12px;
+  margin-bottom: 12px; font-size: 14px; font-weight: 600; }
+.banner span { flex: 1; }
+.banner button { padding: 8px 12px; font-size: 14px; flex: none; }
+.lost { background: #fee2e2; color: #7f1d1d; border: 2px solid var(--danger); border-radius: 14px; padding: 14px; margin-bottom: 12px; }
+.lost p { margin: 6px 0 10px; font-size: 14px; }
+.row2 { display: flex; gap: 10px; }
+.row2 button { flex: 1; }
+.libfoot { padding: 8px 14px calc(var(--bot) + 10px); border-top: 1px solid var(--line); background: var(--bg); }
+.lastbackup { font-size: 13px; color: var(--muted); text-align: center; margin-bottom: 6px; }
+.libbtns { display: flex; gap: 8px; }
+.libbtns button { flex: 1; padding: 9px 6px; font-size: 15px; }
 
 /* camera */
-#video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; background: #000; }
+/* contain, not cover: the whole frame stays visible, so a page in frame is never cropped off-screen */
+#video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000; z-index: 0; }
 .camctl { position: absolute; left: 0; right: 0; bottom: 0; display: flex; align-items: center; justify-content: space-between;
-  padding: 16px 22px calc(var(--bot) + 22px); background: linear-gradient(transparent, rgba(0,0,0,.6)); }
+  padding: 16px 22px calc(var(--bot) + 22px); background: linear-gradient(transparent, rgba(0,0,0,.6)); z-index: 3; }
 .camctl .ghost { min-width: 78px; }
 .shutter { width: 74px; height: 74px; border-radius: 50%; background: #fff; border: 5px solid rgba(255,255,255,.45); background-clip: padding-box; padding: 0; }
 .hint { position: absolute; top: calc(var(--top) + 14px); left: 50%; transform: translateX(-50%); background: rgba(0,0,0,.65);
-  padding: 8px 14px; border-radius: 20px; font-size: 14px; white-space: nowrap; }
+  padding: 8px 14px; border-radius: 20px; font-size: 14px; white-space: nowrap; z-index: 3; }
+.camtap { position: absolute; left: 50%; top: 45%; transform: translate(-50%, -50%); z-index: 4; background: var(--primary); color: #fff;
+  font-weight: 600; padding: 16px 22px; border-radius: 14px; }
 .camerror { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
-  gap: 16px; padding: 30px; text-align: center; background: var(--dark); }
+  gap: 16px; padding: 30px; text-align: center; background: var(--dark); z-index: 5; }
 
 /* edit */
 #editStage { position: relative; flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; overflow: hidden; }
@@ -79,6 +96,24 @@ input, select { font: inherit; }
 .sheet .row2 button { flex: 1; }
 .sheet .result { margin: 6px 0 12px; font-weight: 600; }
 .sheet img.big { width: 100%; border-radius: 8px; display: block; }
+.sheet h3 { margin: 18px 0 6px; font-size: 16px; }
+.sheet p { margin: 0 0 12px; }
+.sheet .muted { color: var(--muted); font-size: 14px; }
+.sheet label.check { display: flex; align-items: center; gap: 10px; color: var(--text); font-weight: 500; font-size: 15px; }
+.sheet label.check input { width: 22px; height: 22px; flex: none; margin: 0; }
+.sheet button:disabled { opacity: .5; }
+.seg { display: flex; background: var(--line); border-radius: 10px; padding: 3px; margin-bottom: 14px; }
+.seg button { flex: 1; background: none; padding: 8px; font-weight: 600; color: var(--muted); }
+.seg button.on { background: #fff; color: var(--text); box-shadow: 0 1px 3px rgba(0,0,0,.15); }
+.pick { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: -4px 0 12px; }
+.pick button { position: relative; padding: 0; background: none; border: 3px solid transparent; border-radius: 8px; overflow: hidden; }
+.pick button img { width: 100%; display: block; opacity: .45; }
+.pick button.on { border-color: var(--primary); }
+.pick button.on img { opacity: 1; }
+.pick button span { position: absolute; top: 3px; left: 3px; background: rgba(15,23,42,.8); color: #fff; font-size: 11px; padding: 1px 6px; border-radius: 8px; }
+.kv { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; font-size: 15px; margin-bottom: 10px; }
+.kv dt { color: var(--muted); }
+.kv dd { margin: 0; font-weight: 600; }
 
 /* overlays */
 #busy { position: fixed; inset: 0; background: rgba(11,18,32,.72); z-index: 100; display: flex; flex-direction: column;
@@ -89,3 +124,14 @@ input, select { font: inherit; }
   padding: 11px 16px; border-radius: 12px; font-size: 14px; max-width: 88%; text-align: center; opacity: 0; pointer-events: none;
   transition: .25s; z-index: 120; }
 #toast.on { opacity: 1; transform: translate(-50%, 0); }
+
+/* debug panel (debug.js) */
+#debugPanel { position: fixed; left: 0; right: 0; top: 0; z-index: 200; max-height: 40%; overflow: hidden; background: rgba(0,0,0,.72);
+  color: #a7f3d0; font: 11px/1.35 ui-monospace, Menlo, monospace; padding: calc(var(--top) + 4px) 8px 6px;
+  pointer-events: none; /* taps go through to the app; only the panel's buttons are tappable (use Copy to get the text) */ }
+#debugPanel .dbtns button { pointer-events: auto; }
+#debugPanel pre { margin: 4px 0; white-space: pre-wrap; word-break: break-word; }
+#debugPanel .dstat { color: #fde68a; }
+#debugPanel .dbtns { display: flex; gap: 6px; align-items: center; }
+#debugPanel .dbtns b { flex: 1; color: #fff; }
+#debugPanel button { font-size: 12px; padding: 4px 8px; background: #334155; color: #fff; border-radius: 6px; }

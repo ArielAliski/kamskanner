@@ -2,7 +2,7 @@
 
 A personal document scanner that runs as an installable web app (PWA) on an iPhone. Photograph a page, flatten and clean it up, collect pages into a scan, and export a PDF. Everything stays on the device. There is no backend, no account and no build step.
 
-> **Status:** Phases 1 and 2 are done (capture, crop, filters, multi-page, PDF export, local library). OCR, the searchable PDF text layer, folders and smart naming are planned (see [Roadmap](#9-roadmap)).
+> **Status:** Phases 1 and 2 are done (capture, crop, filters, multi-page, PDF export, local library). v2 work (`INSTRUCTIONS_v2.md`): tasks 1–3 done in release `scanner-v2` (camera preview fix + debug panel, backup/restore + data-loss protection, image export). Next: better edge detection, live scanning, rebrand to KamSkanner, then OCR (see [Roadmap](#9-roadmap)).
 
 ---
 
@@ -32,21 +32,25 @@ Decisions that should not be changed lightly:
 /
 ├── index.html              All screens (markup only) + script tags
 ├── style.css               All styling (mobile-first, iPhone safe areas)
-├── app.js                  All app logic (UI, camera, storage, PDF)
+├── app.js                  All app logic (UI, camera, storage, PDF, backup UI)
 ├── cvops.js                Image operations on OpenCV.js (detect, warp, filters)
+├── backup.js               DOM-free: backup format, ZIP writer/reader, backup-nudge rule
+├── debug.js                On-screen debug panel (errors + camera status), loaded first
 ├── sw.js                   Service worker (offline cache)
 ├── manifest.webmanifest    PWA install metadata
 ├── icons/                  icon-180.png (Apple), icon-192.png, icon-512.png
 ├── lib/
 │   ├── opencv.js           OpenCV.js 5.0.0 (npm: @techstark/opencv-js), ~13 MB, WASM embedded
-│   └── jspdf.umd.min.js    jsPDF 4.2.1 (npm: jspdf)
+│   ├── jspdf.umd.min.js    jsPDF 4.2.1 (npm: jspdf)
+│   └── fflate.min.js       fflate 0.8.3 (npm: fflate, umd build); only used to inflate re-compressed backups
 ├── tests/
-│   └── test_ops.js         Node test for cvops.js (see Testing)
-├── DOCUMENTATION.md        This file
+│   ├── test_ops.js         Node test for cvops.js (see Testing)
+│   └── test_backup.js      Node test for backup.js (no install needed)
+├── README.md               This file (developer documentation)
 └── CLAUDE.md               Short pointer for Claude Code
 ```
 
-Script load order in `index.html` matters: `lib/jspdf.umd.min.js` → `cvops.js` → `app.js`. OpenCV is **not** in a script tag; `app.js` loads it lazily (see [OpenCV loading](#51-opencv-loading)).
+Script load order in `index.html` matters: `debug.js` → `lib/jspdf.umd.min.js` → `lib/fflate.min.js` → `backup.js` → `cvops.js` → `app.js`. OpenCV is **not** in a script tag; `app.js` loads it lazily (see [OpenCV loading](#51-opencv-loading)).
 
 ---
 
@@ -62,7 +66,7 @@ Script load order in `index.html` matters: `lib/jspdf.umd.min.js` → `cvops.js`
 The service worker caches files **cache-first**, so changed files will not show up on the phone until the cache name changes.
 
 1. Edit files.
-2. In `sw.js`, bump `const CACHE = 'scanner-v1'` to `scanner-v2`, and so on.
+2. In `sw.js`, bump `const CACHE = 'scanner-v2'` to `scanner-v3`, and so on. Also update `APP_VERSION` at the top of `app.js` (it is written into backups and shown in Settings).
 3. If you add a file the app needs offline, add it to `SHELL` (or `BIG`) in `sw.js`.
 4. Commit and push. Wait for the Pages deploy (about 1 minute).
 5. On the phone, open the app, close it fully (swipe away) and open it again. The new worker installs and takes over; one more reload may be needed.
@@ -81,7 +85,13 @@ npx serve .          # or: python -m http.server 8000
 npm i -D @techstark/opencv-js
 node tests/test_ops.js
 ```
-Expected: corner error under about 3 px, all filters print a size, blank image gives `null`, and `OK` at the end. There are no automated UI tests; UI changes must be checked on a real iPhone.
+Expected: corner error under about 3 px, all filters print a size, blank image gives `null`, and `OK` at the end.
+
+`tests/test_backup.js` covers `backup.js` (file names, manifest build/parse and repair, nudge thresholds, CRC32, ZIP write/read including UTF-8 names, deflated ZIPs, truncated/corrupt files, full round trip). It needs nothing installed:
+```bash
+node tests/test_backup.js
+```
+There are no automated UI tests; UI changes must be checked on a real iPhone. For quick desktop checks, a canvas `captureStream()` can stand in for the camera by overriding `navigator.mediaDevices.getUserMedia` in the console.
 
 ---
 
@@ -112,7 +122,14 @@ Expected: corner error under about 3 px, all filters print a size, blank image g
 | `S.edit` | Current edit session (see below), or `null`. |
 | `S.stream` / `S.meter` | Live camera `MediaStream` and the light-meter interval timer. |
 | `S.cv` / `S.cvPromise` | The loaded OpenCV object and the (memoised) loading promise. |
-| `S.pdf` | The last generated PDF `{blob, name}`, used by the Share button. |
+| `S.view` | Name of the visible view. |
+| `S.camPlay` / `S.camStarting` / `S.camLowRes` | Last `video.play()` result (for the debug panel) / guard against starting the camera twice / full resolution stalled, so 1080p is used this session. |
+| `S.sessionAdded` | Pages added since ＋ Scan / ＋ Add page; decides whether **Done** offers a PDF copy. |
+| `S.exp` | Export sheet state `{kind:'pdf'/'img', pick:Set, result, sheet}`. |
+| `S.sheetSeq` / `S.sheetCancel` | Sheet identity (async work checks `sheetIs(id)` before touching a sheet that may have closed) / cleanup hook run when a sheet closes. |
+| `S.working` | A backup or restore is running (they never overlap). |
+| `S.persisted` | Result of `navigator.storage.persisted()`. |
+| `S.backup` | `{at, scans, pages}` of the last backup that was actually saved. |
 
 `S.edit` shape: `{srcBlob, srcCanvas, corners, filter, rot, pageIndex, pageId, mode ('crop'|'filter'), warped, cache, view}`
 - `srcCanvas`: the source photo (≤ 2800 px) drawn on a canvas.
@@ -132,7 +149,7 @@ Expected: corner error under about 3 px, all filters print a size, blank image g
 4. **Edit, filter mode:** `toFilter()` warps the page to a flat rectangle (≤ 2400 px), then the user picks Original, Natural, Gray or B&W, and can rotate with ⟳. **Save page** runs `finishEdit()`.
 5. `finishEdit()` encodes the result as JPEG (quality 0.88), builds the page object, pushes it to `S.doc` (creating the doc if needed), and calls `persist()`.
 6. `afterEdit()` routes by `S.origin`: next queued import, or back to the camera, or the pages view.
-7. **Done** on the camera → pages view (or library if no page was saved).
+7. **Done** on the camera → pages view (or library if no page was saved). If pages were added in this session and the setting is on, the **"Saved in the app. Save a PDF copy to Files?"** sheet opens. The PDF is built in the background while the sheet is open (last used size/quality); the button stays disabled ("Preparing…") until it is ready, so the tap itself only calls `navigator.share`.
 
 ### Import
 **Import** on the camera picks photos from the library (multiple allowed). `S.origin='import'`, files go through `fileToSrcBlob()` (downscale to ≤ 2800 px and apply EXIF rotation), then the same edit flow, one at a time.
@@ -140,9 +157,33 @@ Expected: corner error under about 3 px, all filters print a size, blank image g
 ### Re-edit an existing page
 Pages view → ✎ → `startEdit(page.src, {pageIndex, corners, filter, rot, pageId})`. It starts from the **original photo** (`page.src`) with the saved corners, so crop adjustments are lossless.
 
-### Export PDF
-Pages view → **PDF** → sheet with page size (A4 / Letter / Fit to scan) and quality (High / Medium / Small) → **Create PDF** → **Share / Save**.
-The PDF is built first and shared in a **second tap** on purpose: iOS requires `navigator.share()` to run right after a user tap, and PDF generation can take longer than iOS allows. Do not merge these into one step.
+### Export (PDF or images)
+Pages view → **Export** → sheet with **PDF | Images**, then:
+- PDF: page size (A4 / Letter / Fit to scan) and quality (High / Medium / Small).
+- Images: JPG or PNG; quality for JPG (High = the stored `page.out` bytes untouched, Medium/Small = re-encoded with the PDF presets). PNG is decoded and re-encoded at full size (much larger).
+- Pages: all, or **Choose pages…** (thumbnail toggles). Applies to PDF too.
+
+→ **Create** → **Share / Save**. Several images become `<Scan name>.zip` with `page-01.jpg`, … (numbered by their page number in the scan); a single image is shared directly, without a ZIP.
+Everything is built first and shared in a **second tap** on purpose: iOS requires `navigator.share()` to run right after a user tap, and building can take longer than iOS allows. Do not merge these into one step. The page viewer (tap a page) also has **Share page**, which shares `page.out` directly (no build step needed).
+
+### Backup
+Library → **Backup** (or **Back up now** on the banner) → builds `KamSkanner-backup-YYYY-MM-DD-HHmm.zip` → **Save to Files** (second tap, same iOS rule). Only after the share succeeds is the backup recorded (`lastBackupAt` = the time the build started). ZIP layout:
+```
+backup.json                         format version, app version, created date, all docs + page metadata + paths
+Scans/<Scan name>/page-01.jpg       final images (page.out) in order: readable without the app
+_data/<docId>/<pageId>-src.jpg      original photos (page.src), for lossless re-edit after restore
+```
+`backup.json`: `{format:1, app, appVersion, created, createdISO, counts:{scans,pages}, docs:[{id,name,created,updated, pages:[{id,corners,filter,rot,w,h,out,src}]}]}`. Folder names are made Windows-safe and unique (ignoring case). The original-photo path includes the doc id because page ids are only unique within a doc (a "Keep both" restore duplicates them).
+The ZIP is written by `backup.js` itself as *stored* (uncompressed) entries: JPEGs don't compress, and the page Blobs are placed into the output Blob by reference, so the library is never copied into JS memory at once (iOS memory). Each Blob is read once, only to compute its CRC.
+
+### Restore
+Library → **Restore** (or the loss screen) → pick the ZIP. `readZip` reads only the central directory; each image is then read with `Blob.slice` and its CRC is checked. Per scan: every page image must exist, decode and pass its CRC, otherwise the whole scan is reported and skipped (never half a doc). A missing original photo only downgrades that page (it re-edits from the final image, with `filter:'original'`, no rotation). If scan ids already exist the user chooses **Skip them** (default) or **Keep both** (new id, name + "(restored)"); nothing is ever overwritten. Progress "Restoring N of M…", then a summary sheet. A quota error stops the restore with a clear message. Deflated ZIPs (e.g. re-zipped on Windows) are inflated with fflate.
+
+### Data-loss protection
+- **Verified saves:** `persist()` reads the doc back after every write (`DB.verify`: both records exist, page count matches) and shows an error toast if not; quota errors say "Storage full: back up, then delete old scans." It returns `true/false`.
+- **Loss detection:** `scn_hadData` and `scn_docCount` (localStorage) remember that the app held scans. If the DB is empty on startup while both say there were scans, the library shows a red **"Your scans seem to be missing… restore it now"** panel. Deleting scans updates `docCount`, so deleting everything yourself doesn't trigger it ("I deleted them" also dismisses it). Caveat: if iOS wipes localStorage together with IndexedDB, nothing is left to detect with.
+- **Backup nudge:** a banner "N scans not backed up" when scans changed since the last backup and (never backed up, or more than `NUDGE_MIN_SCANS` = 3 changed scans, or the last backup is older than `NUDGE_MAX_DAYS` = 7 days). Constants in `backup.js`. The library footer shows "Last backup: <date>".
+- `navigator.storage.persist()` is requested at startup (and again when Settings opens). **Settings** shows whether storage is protected, space used, Home Screen app vs Safari tab, last backup, and plain-language advice.
 
 ---
 
@@ -178,7 +219,8 @@ Notes:
 - Both `src` and `out` are stored, so each page costs roughly 1 to 2 MB. This is deliberate (non-destructive editing).
 - Rotation from the grid (⟳) rotates `out` directly and increments `page.rot`. When re-editing, `rot` is re-applied to the freshly warped page, so rotation survives edits.
 - The in-memory `S.doc` has the same shape as the saved data, plus the metadata fields.
-- After the first successful save the app calls `navigator.storage.persist()` to reduce the chance iOS evicts the data.
+- The app calls `navigator.storage.persist()` at startup to reduce the chance iOS evicts the data.
+- App-level values live in a reserved record `{id:'_app', lastBackupAt, lastBackupScans, lastBackupPages}` in the **`data`** store (doc ids are base36 and never start with `_`). This avoided a DB version bump, which would break rolling back to older code (opening a DB with a lower version fails). The same values are mirrored in localStorage (`scn_lastBackupAt`, `scn_lastBackupCounts`); startup uses the newer of the two.
 - **Schema changes:** bump the version in `indexedDB.open('scanner', N)` and handle it in `onupgradeneeded`. Adding fields to docs or pages does not need a version bump, but code must tolerate old records missing the field (for example, `p.rot || 0`).
 
 ---
@@ -196,24 +238,43 @@ All functions take OpenCV (`cv`) first, then RGBA bytes (`Uint8ClampedArray`), w
 | `filter(cv, rgba, w, h, name)` | `natural`: `convertScaleAbs(1.15, 6)`. `gray`: grayscale + min/max normalise. `bw`: grayscale → 3×3 blur → adaptive Gaussian threshold (block size ≈ min(w,h)/30, forced odd and ≥ 15; C = 12). Any other name returns a copy. |
 | `orderPoints(pts)` | Sorts 4 `{x,y}` points into TL, TR, BR, BL. |
 
+### 7.1b `backup.js`: `window.Backup` (also `module.exports` for Node)
+DOM-free; uses only `Blob`, `TextEncoder/Decoder`. Covered by `tests/test_backup.js`.
+
+| Function | Behaviour |
+|---|---|
+| `planBackup(entries, {now, appVersion})` | `entries = [{meta, pages}]` → `{manifest, files:[{path, doc, page, kind:'out'/'src'}], skipped}`. Pages without `out` are skipped. |
+| `parseManifest(obj, hasFile)` | Validates `backup.json`. Throws for an unusable file (not a backup, newer format). Returns `{created, appVersion, docs, problems}`; incomplete scans go to `problems`. Repairs bad corners/filter/rot. |
+| `backupNudge(docs, lastBackupAt, now)` | `null` or `{pending, never}` (see Data-loss protection). |
+| `createZipWriter()` | `add(path, Uint8Array/string/Blob)`, `finish()` → `Blob`. Stored entries, UTF-8 names. |
+| `readZip(blob)` / `entryData(blob, entry)` | Central-directory index (Map name → entry) / one entry's bytes, CRC-checked, inflated if deflated. No ZIP64. |
+| `backupFileName`, `safeName`, `pageFileName`, `crc32` | Helpers. |
+
+### 7.1c `debug.js`: `window.DBG`
+Always records `error`, `unhandledrejection`, `console.error/warn` (last 150 lines). The panel shows when the URL has `?debug=1`, after tapping the **Scans** title 5 times, or via **Settings → Show debug panel**. The choice is remembered in `scn_debug`, which matters because the installed app can't be opened with a URL parameter. It shows display-mode plus the camera status from `app.js` (`video.readyState`, size, `paused`, `play()` result, `#camError` computed display, track state and `getSettings()`, storage persisted), refreshed every 0.5 s. Taps pass through it; **Copy** puts everything on the clipboard so it can be pasted into a message. `DBG.log()` adds a line.
+
 ### 7.2 `app.js`: main functions
 
 | Area | Functions |
 |---|---|
 | Helpers | `$`, `sleep`, `uid`, `getSet/setSet` (localStorage prefs, prefix `scn_`), `toast`, `busy`, `fmtDate`, `fmtSize`, `safeFile`, `defaultName` |
 | Images | `blobToImage`, `drawScaled` (scale to a max dimension), `canvasToBlob`, `thumbOf`, `rotateCanvas` (90° clockwise), `fileToSrcBlob` |
-| Storage | `DB.listDocs / getData / save / remove`, `persist()` (updates metadata and saves the doc) |
+| Storage | `DB.listDocs / countDocs / getData / save / verify / remove / getApp / putApp`, `persist()` (updates metadata, saves, verifies; returns true/false), `noteDocCount`, `requestPersist`, `loadBackupState / saveBackupState` |
 | OpenCV | `loadCV()`: lazy, memoised, retried on failure |
-| Views | `show(name)` (also stops the camera unless going to camera or edit), `openLibrary`, `openDoc`, `openCamera`, `openPages` |
-| Camera | `openCamera`, `stopCamera`, `camError`, `startLightMeter`, `shutter`, `startFromFile` |
+| Views | `show(name)` (also stops the camera unless going to camera or edit), `openLibrary` (also banner / loss panel / last backup), `openDoc`, `openCamera`, `openPages` |
+| Camera | `openCamera` (guarded) → `startCamera`, `attachVideo` (muted + playsinline, waits for `loadedmetadata`, `play()`, shows "Tap to start camera" if it rejects), `stopCamera`, `camError`, `startLightMeter`, `shutter`, `startFromFile`, `cameraStatus` (debug panel); `visibilitychange` re-attaches or restarts the camera |
 | Edit | `startEdit`, `setEditMode`, `autoDetect`, `layoutCrop`, `drawCrop`, `cornerPx`, drag handler (IIFE `wireCropDrag`), `toFilter`, `applyFilter`, `fitPreview`, `finishEdit`, `afterEdit` |
-| Pages | `renderGrid`, `pageAction(i, action)` (left, right, rot, edit, del, view), `viewPage` |
-| Export | `openSheet/closeSheet`, `openExport`, `makePdf`, `sharePdf` |
+| Pages | `renderGrid`, `pageAction(i, action)` (left, right, rot, edit, del, view), `viewPage` (with Share page) |
+| Sheets | `openSheet` (returns an id) / `closeSheet` / `sheetIs(id)`, `askChoice(title, text, buttons)` → Promise of the chosen id or null |
+| Sharing | `shareFile(blob, name, type)` (Web Share, download fallback; returns true if done), `downloadBlob` |
+| Export | `openExport`, `syncExport`, `resetExport`, `makeExport`, `buildPdf(pages, size, qual, onProgress)`, `pageImage(page, fmt, qual)`, `offerPdfCopy` |
+| Backup | `exclusive(fn)`, `makeBackup`, `restoreBackup(file)`, `openSettings` |
 
 ### 7.3 Settings in `localStorage`
-`scn_filter` (last filter used, default `natural`), `scn_pdfsize` (`a4`|`letter`|`fit`), `scn_pdfqual` (`high`|`med`|`low`), `scn_tipDismissed`. These are only conveniences; losing them is harmless.
+Preferences (losing them is harmless): `scn_filter` (last filter used, default `natural`), `scn_pdfsize` (`a4`|`letter`|`fit`), `scn_pdfqual` (`high`|`med`|`low`, also used for JPG export), `scn_xkind` (`pdf`|`img`), `scn_imgfmt` (`jpg`|`png`), `scn_offerCopy` (`1` by default: offer a PDF copy after each scan), `scn_tipDismissed`, `scn_debug`.
+Data-safety markers: `scn_hadData`, `scn_docCount` (loss detection), `scn_lastBackupAt`, `scn_lastBackupCounts` (mirror of the `_app` record).
 
-### 7.4 PDF export details (`makePdf`)
+### 7.4 PDF export details (`buildPdf`)
 - Each page is decoded from `page.out`, downscaled and re-encoded with `toDataURL('image/jpeg', q)`:
   High = 2400 px at q 0.85, Medium = 1700 px at 0.70, Small = 1200 px at 0.55.
 - Page size in points: A4 595.28×841.89, Letter 612×792. Landscape pages are detected per image (width > height) and the page is rotated to match. "Fit to scan" makes each PDF page match the image proportions (longest side 842 pt).
@@ -232,10 +293,11 @@ All functions take OpenCV (`cv`) first, then RGBA bytes (`Uint8ClampedArray`), w
 
 ## 8. iOS / PWA gotchas (read before debugging)
 
+0. **Camera preview was black (fixed in v2). Root cause: CSS.** `.camerror { display:flex }` overrode the browser's default `[hidden] { display:none }` (author styles beat the UA rule), and only `.view`, `.modal` and `#busy` had an `!important` override. So `#camError`, an opaque full-screen panel (`inset:0`, dark background), was **always visible** on top of the running video, even though the camera was on. `.tools` had the same bug (the filter toolbar showed in crop mode). Fix: a global `[hidden] { display:none !important }`. **Rule: never rely on `hidden` for an element whose class sets `display` unless that global rule is in place.** Hardening added at the same time: if no video frames arrive within 3 s at the full 4032×3024 request, the camera restarts at 1080p for the rest of the session (debug panel line `requested:`); `muted`/`playsinline` set in JS, wait for `loadedmetadata` before `play()`, a "Tap to start camera" button if `play()` rejects, `play()` again when returning from the edit screen, restart on `visibilitychange`, `object-fit: contain`. Verified on desktop; confirm on the phone with the debug panel (`camError: hidden=true display=none`, `play(): ok`).
 1. **Safari tab and the installed Home Screen app have separate storage.** Scans made in a Safari tab will **not** appear in the installed app. Always use the Home Screen icon. Deleting the app also deletes its scans.
-2. **iOS may evict storage** for sites that aren't used for a while. Installing to the Home Screen and `storage.persist()` greatly reduce this, but it is not a guarantee. A backup/export feature is on the roadmap.
+2. **iOS may evict storage** for sites that aren't used for a while. Installing to the Home Screen and `storage.persist()` greatly reduce this, but it is not a guarantee. Hence Backup/Restore, the backup banner and the loss-detection screen.
 3. **Camera permission** may be requested again each launch of the installed app. The stream is kept alive while moving between camera and edit screens to avoid extra prompts, and is stopped when leaving to the pages or library views.
-4. **`navigator.share` needs a fresh user tap**, hence the two-step PDF export.
+4. **`navigator.share` needs a fresh user tap**, hence the two-step export and backup, and the pre-built PDF in the post-scan sheet.
 5. **Canvas size limits** (about 16.7 megapixels on iOS Safari): photos are downscaled to ≤ 2800 px before drawing, and warps are capped at 2400 px. Don't raise these casually.
 6. **Downloads in standalone mode** can navigate away from the app with no way back. This is why sharing is preferred and the download link is only a fallback.
 7. **`getUserMedia` needs HTTPS** (or localhost).
@@ -261,10 +323,9 @@ Planned order (from the original feature list):
 - **Search** across OCR text (a simple in-memory filter over `docs` plus OCR text is fine at personal scale).
 
 ### Later ideas
-- Live edge-outline overlay on the camera (run `detectCorners` on a small frame about 5 times per second and draw a polygon). Watch the performance on the iPhone.
-- Backup/restore: export all scans as a zip or JSON, and import it back (protects against iOS eviction).
+- (Now planned in `INSTRUCTIONS_v2.md` tasks 4–6: multi-strategy edge detection tuned on real photos, live overlay + auto-capture, KamSkanner rebrand.)
 - Better "Natural" filter with real shadow removal (background normalisation).
-- Torch toggle, burst/auto-capture when the page is stable, page-by-page PDF re-order drag and drop.
+- Torch toggle, page-by-page PDF re-order drag and drop.
 - Multi-select export of several scans into one PDF.
 
 ---
@@ -282,6 +343,7 @@ Planned order (from the original feature list):
 
 - No OCR or text layer yet (Phase 3).
 - No folders, and the library is a flat list sorted by last change (Phase 4).
+- Backups are single ZIP files without ZIP64: at most 4 GB / 65,535 files (far beyond what an iPhone can build in memory anyway).
 - Edge detection is run after the shot, not live. It works best with a page on a contrasting surface; otherwise drag the corners.
 - The "Natural" filter is a simple contrast lift, not shadow removal.
 - No in-app PDF preview; use the pages grid (tap a page to view it full size). iOS can't reliably embed multi-page PDFs in a page.
