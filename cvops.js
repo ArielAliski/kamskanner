@@ -18,15 +18,286 @@
 
   function dist(a, b) { return Math.hypot(a.x - b.x, a.y - b.y); }
 
-  // Order 4 points as top-left, top-right, bottom-right, bottom-left.
+  // Order 4 points as top-left, top-right, bottom-right, bottom-left. Sorting by angle around the centre always
+  // gives a non-crossing outline; the old x+y / y−x sort could pick the same corner twice for a page tilted near 45°.
   function orderPoints(p) {
-    const bySum = p.slice().sort((a, b) => (a.x + a.y) - (b.x + b.y));
-    const byDiff = p.slice().sort((a, b) => (a.y - a.x) - (b.y - b.x));
-    return [bySum[0], byDiff[0], bySum[3], byDiff[3]];
+    const cx = p.reduce((s, q) => s + q.x, 0) / p.length, cy = p.reduce((s, q) => s + q.y, 0) / p.length;
+    const ring = p.slice().sort((a, b) => Math.atan2(a.y - cy, a.x - cx) - Math.atan2(b.y - cy, b.x - cx)); // clockwise on screen
+    let start = 0;
+    ring.forEach((q, i) => { if (q.x + q.y < ring[start].x + ring[start].y) start = i; });
+    return [0, 1, 2, 3].map(k => ring[(start + k) % 4]);
+  }
+
+  /* ---------- page detection ----------
+     detectQuad runs several strategies, turns every plausible contour into 4-corner candidates and keeps the one
+     with the best score. Strategies: Canny with thresholds from the image median plus two fixed pairs (one low,
+     for white paper on a light desk), Otsu threshold (bright paper), and a "paper colour" mask (bright, low
+     saturation). Score: how much of each side lies on a real edge, brightness contrast across the sides,
+     how well the quad fits its contour, size, and penalties for odd angles or hugging the photo border.
+     Tuned with tests/edge_bench.js. Every Mat is deleted (WASM memory). */
+
+  function otsuLevel(u8) {
+    const hist = new Float64Array(256);
+    for (let i = 0; i < u8.length; i++) hist[u8[i]]++;
+    const total = u8.length;
+    let sum = 0; for (let v = 0; v < 256; v++) sum += v * hist[v];
+    let sumB = 0, wB = 0, best = 0, level = 128;
+    for (let v = 0; v < 256; v++) {
+      wB += hist[v]; if (!wB) continue;
+      const wF = total - wB; if (!wF) break;
+      sumB += v * hist[v];
+      const mB = sumB / wB, mF = (sum - sumB) / wF, between = wB * wF * (mB - mF) * (mB - mF);
+      if (between > best) { best = between; level = v; }
+    }
+    return level;
+  }
+
+  // Is point p inside convex quad q (with a tolerance of `tol` pixels)?
+  function insideQuad(p, q, tol) {
+    let sign = 0;
+    for (let i = 0; i < 4; i++) {
+      const a = q[i], b = q[(i + 1) % 4], len = dist(a, b) || 1;
+      const c = ((b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)) / len; // signed distance
+      if (Math.abs(c) <= tol) continue;
+      const s = Math.sign(c);
+      if (!sign) sign = s; else if (s !== sign) return false;
+    }
+    return true;
+  }
+
+  const shoelace = q => Math.abs(q.reduce((s, p, i) => { const n = q[(i + 1) % 4]; return s + p.x * n.y - n.x * p.y; }, 0)) / 2;
+
+  function scoreQuad(q, ctx) {
+    const { w, h, mag, gray } = ctx;
+    const area = shoelace(q), frac = area / (w * h);
+    if (frac < 0.03 || frac > 0.985) return null;
+    // interior angles and side lengths
+    const sides = [], mins = Math.min(w, h);
+    for (let i = 0; i < 4; i++) {
+      const a = q[(i + 3) % 4], b = q[i], c = q[(i + 1) % 4];
+      const v1 = { x: a.x - b.x, y: a.y - b.y }, v2 = { x: c.x - b.x, y: c.y - b.y };
+      const cos = (v1.x * v2.x + v1.y * v2.y) / (Math.hypot(v1.x, v1.y) * Math.hypot(v2.x, v2.y) || 1);
+      const ang = Math.acos(Math.max(-1, Math.min(1, cos))) * 180 / Math.PI;
+      if (ang < 45 || ang > 135) return null;
+      sides.push(dist(b, c));
+    }
+    if (Math.min(...sides) < mins * 0.08) return null;
+    const ratio = Math.max(sides[0] + sides[2], sides[1] + sides[3]) / Math.min(sides[0] + sides[2], sides[1] + sides[3]);
+    if (ratio > 5) return null;
+    // centre of the quad, to know which side of each edge is "inside"
+    const cx = q.reduce((s, p) => s + p.x, 0) / 4, cy = q.reduce((s, p) => s + p.y, 0) / 4;
+    const px = (x, y) => { const xi = Math.round(x), yi = Math.round(y); return xi >= 0 && yi >= 0 && xi < w && yi < h ? yi * w + xi : -1; };
+    let supSum = 0, supMin = 1, conSum = 0, extSum = 0;
+    for (let i = 0; i < 4; i++) {
+      const a = q[i], b = q[(i + 1) % 4], len = dist(a, b) || 1;
+      // Does the edge keep going past the corners? A paper edge stops there; tile grout, table edges and
+      // other long lines don't.
+      let ext = 0, extN = 0;
+      for (const t of [-0.22, -0.16, -0.1, 1.1, 1.16, 1.22]) {
+        const x = a.x + (b.x - a.x) * t, y = a.y + (b.y - a.y) * t;
+        if (x < 0 || y < 0 || x >= w || y >= h) continue;
+        extN++;
+        let m = 0;
+        for (let d = -2; d <= 2; d++) { const j = px(x - (b.y - a.y) / len * d, y + (b.x - a.x) / len * d); if (j >= 0 && mag[j] > m) m = mag[j]; }
+        if (m >= ctx.edgeT) ext++;
+      }
+      extSum += extN ? ext / extN : 0;
+      let nx = -(b.y - a.y) / len, ny = (b.x - a.x) / len;            // unit normal
+      const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+      if ((cx - mx) * nx + (cy - my) * ny < 0) { nx = -nx; ny = -ny; } // point inwards
+      const N = 36, off = Math.max(3, mins * 0.018);
+      let strong = 0, inSum = 0, outSum = 0, cnt = 0;
+      for (let k = 0; k < N; k++) {
+        const t = 0.08 + 0.84 * k / (N - 1), x = a.x + (b.x - a.x) * t, y = a.y + (b.y - a.y) * t;
+        let m = 0;
+        for (let d = -2; d <= 2; d++) { const j = px(x + nx * d, y + ny * d); if (j >= 0 && mag[j] > m) m = mag[j]; }
+        if (m >= ctx.edgeT) strong++;
+        const ji = px(x + nx * off, y + ny * off), jo = px(x - nx * off, y - ny * off);
+        if (ji >= 0 && jo >= 0) { inSum += gray[ji]; outSum += gray[jo]; cnt++; }
+      }
+      const s = strong / N; supSum += s; supMin = Math.min(supMin, s);
+      conSum += cnt ? Math.abs(inSum - outSum) / cnt : 0;
+    }
+    const support = 0.5 * supSum / 4 + 0.5 * supMin;
+    const contrast = Math.min(1, conSum / 4 / 60);
+    const fit = ctx.contourArea ? Math.min(ctx.contourArea / area, area / ctx.contourArea) : 0.8;
+    const sizeTerm = Math.sqrt(Math.min(1, frac / 0.25));
+    const edgeTouch = q.filter(p => p.x < 3 || p.y < 3 || p.x > w - 4 || p.y > h - 4).length;
+    let score = 0.42 * support + 0.23 * contrast + 0.15 * fit + 0.2 * sizeTerm - 0.25 * (extSum / 4);
+    if (edgeTouch >= 2) score -= 0.25; // the photo frame itself, or a page cut off by it
+    if (ratio > 3.5) score -= 0.05;
+    return score;
+  }
+
+  // How well a side a→b lies on a real edge that stops at its ends (0..1, higher is better).
+  function sideFit(a, b, ctx) {
+    const { w, h, mag, edgeT } = ctx, len = dist(a, b) || 1;
+    const nx = -(b.y - a.y) / len, ny = (b.x - a.x) / len;
+    const strongAt = (x, y) => {
+      for (let d = -1; d <= 1; d++) {
+        const xi = Math.round(x + nx * d), yi = Math.round(y + ny * d);
+        if (xi >= 0 && yi >= 0 && xi < w && yi < h && mag[yi * w + xi] >= edgeT) return 1;
+      }
+      return 0;
+    };
+    let on = 0, ext = 0;
+    const N = 30;
+    for (let k = 0; k < N; k++) { const t = 0.04 + 0.92 * k / (N - 1); on += strongAt(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t); }
+    for (const t of [-0.12, -0.07, 1.07, 1.12]) ext += strongAt(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
+    return on / N - 0.15 * ext / 4;
+  }
+
+  /* Nudge each corner (hill climbing, coarse to fine) so both of its sides sit on edges. Fixes corners pulled off
+     by a shadow, a touching line or the dilation used to close the outline. */
+  function refineQuad(q, ctx) {
+    q = q.map(p => ({ x: p.x, y: p.y }));
+    const lim = Math.min(ctx.w, ctx.h) * 0.06;
+    const start = q.map(p => ({ x: p.x, y: p.y }));
+    const cornerFit = i => sideFit(q[(i + 3) % 4], q[i], ctx) + sideFit(q[i], q[(i + 1) % 4], ctx);
+    for (const step of [6, 3, 1.5]) {
+      for (let round = 0; round < 4; round++) {
+        let moved = false;
+        for (let i = 0; i < 4; i++) {
+          let bestFit = cornerFit(i), bx = q[i].x, by = q[i].y;
+          const ox = q[i].x, oy = q[i].y;
+          for (const [dx, dy] of [[step, 0], [-step, 0], [0, step], [0, -step], [step, step], [-step, -step], [step, -step], [-step, step]]) {
+            const nx = ox + dx, ny = oy + dy;
+            if (Math.hypot(nx - start[i].x, ny - start[i].y) > lim) continue;
+            q[i].x = nx; q[i].y = ny;
+            const f = cornerFit(i);
+            if (f > bestFit + 1e-6) { bestFit = f; bx = nx; by = ny; }
+          }
+          q[i].x = bx; q[i].y = by;
+          if (bx !== ox || by !== oy) moved = true;
+        }
+        if (!moved) break;
+      }
+    }
+    return q;
+  }
+
+  function detectQuad(cv, rgba, w, h, debug) {
+    const src = matFromRGBA(cv, rgba, w, h);
+    const gray = new cv.Mat(), blur = new cv.Mat(), work = new cv.Mat(), gx = new cv.Mat(), gy = new cv.Mat();
+    const hier = new cv.Mat(), rgb = new cv.Mat(), hsv = new cv.Mat();
+    const k3 = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(3, 3));
+    const k7 = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(7, 7));
+    const mats = [src, gray, blur, work, gx, gy, hier, rgb, hsv, k3, k7];
+    try {
+      cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
+      cv.GaussianBlur(gray, blur, new cv.Size(5, 5), 0);
+      // gradient magnitude, for edge support
+      cv.Sobel(blur, gx, cv.CV_16S, 1, 0, 3); cv.Sobel(blur, gy, cv.CV_16S, 0, 1, 3);
+      const dx = gx.data16S, dy = gy.data16S, n = w * h, mag = new Uint8Array(n);
+      for (let i = 0; i < n; i++) mag[i] = Math.min(255, (Math.abs(dx[i]) + Math.abs(dy[i])) >> 2);
+      const ctx = { w, h, mag, gray: new Uint8Array(blur.data), edgeT: 24, contourArea: 0 };
+
+      const cands = [];
+      const fromContours = (bin, mode, method) => {
+        const contours = new cv.MatVector();
+        try {
+          cv.findContours(bin, contours, hier, mode, cv.CHAIN_APPROX_SIMPLE);
+          for (let i = 0; i < contours.size(); i++) {
+            const cnt = contours.get(i);
+            const hull = new cv.Mat(), approx = new cv.Mat();
+            try {
+              const area = cv.contourArea(cnt);
+              if (area < w * h * 0.03 || area > w * h * 0.99) continue;
+              cv.convexHull(cnt, hull, false, true);
+              const hullArea = cv.contourArea(hull), peri = cv.arcLength(hull, true);
+              let got = false;
+              for (const eps of [0.015, 0.03, 0.05, 0.08]) {
+                cv.approxPolyDP(hull, approx, eps * peri, true);
+                if (approx.rows === 4) {
+                  const d = approx.data32S;
+                  cands.push({ q: [0, 1, 2, 3].map(k => ({ x: d[k * 2], y: d[k * 2 + 1] })), method, area: hullArea });
+                  got = true; break;
+                }
+              }
+              if (!got || hullArea / area > 1.15) { // ragged or curled outline: tightest rotated box as a fallback
+                const box = cv.RotatedRect.points(cv.minAreaRect(hull));
+                cands.push({ q: box.map(p => ({ x: p.x, y: p.y })), method: method + '-box', area: hullArea, penalty: 0.06 });
+              }
+            } finally { cnt.delete(); hull.delete(); approx.delete(); }
+          }
+        } finally { contours.delete(); }
+      };
+
+      // 1) Canny at several sensitivities
+      const med = percentile(blur.data, 0.5);
+      const pairs = [[Math.max(10, 0.66 * med), Math.min(255, Math.max(40, 1.33 * med))], [40, 120], [15, 45]];
+      for (const [lo, hi] of pairs) {
+        cv.Canny(blur, work, lo, hi);
+        cv.dilate(work, work, k3);
+        cv.morphologyEx(work, work, cv.MORPH_CLOSE, k7);
+        fromContours(work, cv.RETR_LIST, `canny${Math.round(lo)}`);
+      }
+      // 2) Otsu threshold: bright paper against a darker surface
+      cv.threshold(blur, work, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU);
+      cv.morphologyEx(work, work, cv.MORPH_OPEN, k7);
+      cv.morphologyEx(work, work, cv.MORPH_CLOSE, k7);
+      fromContours(work, cv.RETR_EXTERNAL, 'otsu');
+      // 3) paper colour: bright and grey/white (low saturation), so coloured or textured surfaces drop out
+      cv.cvtColor(src, rgb, cv.COLOR_RGBA2RGB);
+      cv.GaussianBlur(rgb, rgb, new cv.Size(5, 5), 0);
+      cv.cvtColor(rgb, hsv, cv.COLOR_RGB2HSV);
+      const hd = hsv.data, V = new Uint8Array(n);
+      for (let i = 0; i < n; i++) V[i] = hd[i * 3 + 2];
+      const vT = Math.max(90, otsuLevel(V));
+      const wd = work.data;
+      for (let i = 0; i < n; i++) wd[i] = hd[i * 3 + 2] > vT && hd[i * 3 + 1] < 70 ? 255 : 0;
+      cv.morphologyEx(work, work, cv.MORPH_OPEN, k7);
+      cv.morphologyEx(work, work, cv.MORPH_CLOSE, k7);
+      fromContours(work, cv.RETR_EXTERNAL, 'paper');
+
+      const scored = [];
+      for (const c of cands) {
+        ctx.contourArea = c.area;
+        const s = scoreQuad(c.q, ctx);
+        if (s != null) scored.push({ q: c.q, score: s - (c.penalty || 0), method: c.method, area: shoelace(c.q), carea: c.area });
+      }
+      // Refine the most promising candidates (distinct ones only) and score the refined versions too.
+      scored.sort((a, b) => b.score - a.score);
+      const tops = [];
+      for (const c of scored) {
+        if (tops.length >= 5) break;
+        if (tops.some(t => t.q.every((p, i) => Math.hypot(p.x - c.q[i].x, p.y - c.q[i].y) < 4))) continue;
+        tops.push(c);
+      }
+      for (const c of tops) {
+        const rq = refineQuad(c.q, ctx);
+        ctx.contourArea = c.carea;
+        const s = scoreQuad(rq, ctx);
+        if (s != null) scored.push({ q: rq, score: s - (c.method.endsWith('-box') ? 0.03 : 0), method: c.method + '+r', area: shoelace(rq), carea: c.carea });
+      }
+      let best = null;
+      for (const c of scored) if (!best || c.score > best.score) best = c;
+      if (debug) debug.push(...scored);
+      // A text block or ruled box inside the page can outscore a faint paper edge on a light desk. When a quad
+      // that encloses the winner scores almost as well, the enclosing one is the page.
+      if (best) {
+        let outer = best;
+        for (const c of scored) {
+          if (c.area > outer.area * 1.15 && c.score >= best.score - 0.12 && best.q.every(p => insideQuad(p, c.q, 4))) outer = c;
+        }
+        best = outer;
+      }
+      if (!best || best.score < 0.3) return null;
+      return {
+        corners: orderPoints(best.q).map(p => [Math.min(1, Math.max(0, p.x / w)), Math.min(1, Math.max(0, p.y / h))]),
+        score: Math.round(best.score * 100) / 100, method: best.method,
+      };
+    } finally { mats.forEach(m => m.delete()); }
   }
 
   /* Find the page outline. Returns 4 normalised [x,y] corners (TL,TR,BR,BL) or null. */
   function detectCorners(cv, rgba, w, h) {
+    const r = detectQuad(cv, rgba, w, h);
+    return r ? r.corners : null;
+  }
+
+  /* The original single-strategy detector (v1–v3), kept only so tests/edge_bench.js can compare against it. */
+  function detectCornersLegacy(cv, rgba, w, h) {
     const src = matFromRGBA(cv, rgba, w, h);
     const gray = new cv.Mat(), blur = new cv.Mat(), edges = new cv.Mat();
     const contours = new cv.MatVector(), hier = new cv.Mat();
@@ -230,5 +501,5 @@
 
   const FILTERS = ['original', 'natural', 'noshadow', 'clean', 'vivid', 'gray', 'bw'];
 
-  return { detectCorners, warp, filter, orderPoints, FILTERS };
+  return { detectQuad, detectCorners, detectCornersLegacy, warp, filter, orderPoints, FILTERS };
 });

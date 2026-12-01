@@ -1,7 +1,7 @@
 'use strict';
 (() => {
   // Shown in backups and the settings sheet. Keep in step with CACHE in sw.js.
-  const APP_VERSION = 'v3';
+  const APP_VERSION = 'v4';
 
   /* ---------- tiny helpers ---------- */
   const $ = s => document.querySelector(s);
@@ -13,12 +13,28 @@
   function setSet(k, v) { try { localStorage.setItem('scn_' + k, v); } catch { /* ignore */ } }
 
   let toastTimer;
-  function toast(msg, ms = 3800) {
+  // A short message. With `action` ({label, run}) it shows a button (e.g. Undo) and stays a little longer.
+  function toast(msg, ms = 3800, action) {
     const t = $('#toast');
-    t.textContent = msg; t.classList.add('on');
+    t.textContent = msg;
+    t.classList.toggle('act', !!action);
+    if (action) {
+      const b = document.createElement('button');
+      b.textContent = action.label;
+      b.onclick = () => { t.classList.remove('on'); clearTimeout(toastTimer); action.run(); };
+      t.appendChild(b);
+      ms = Math.max(ms, 6500);
+    }
+    t.classList.add('on');
     clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('on'), ms);
   }
-  function busy(on, text) { $('#busy').hidden = !on; if (text) $('#busyText').textContent = text; }
+  // The busy overlay. Pass onStop to show a Stop button (it stays until busy(false)).
+  function busy(on, text, onStop) {
+    $('#busy').hidden = !on; if (text) $('#busyText').textContent = text;
+    const b = $('#busyStop');
+    if (!on) { b.hidden = true; b.onclick = null; }
+    else if (onStop) { b.hidden = false; b.onclick = onStop; }
+  }
 
   function pad2(n) { return String(n).padStart(2, '0'); }
   function defaultName() {
@@ -108,10 +124,36 @@
         const [m, d] = await Promise.all([p(t.objectStore('docs').get(id)), p(t.objectStore('data').get(id))]);
         return !!m && !!d && Array.isArray(d.pages) && d.pages.length === pageCount && m.count === pageCount;
       },
+      async getMeta(id) { const db = await open(); return p(db.transaction('docs').objectStore('docs').get(id)); },
       async remove(id) {
         const db = await open();
         const t = db.transaction(['docs', 'data'], 'readwrite');
         t.objectStore('docs').delete(id); t.objectStore('data').delete(id);
+        return txDone(t);
+      },
+      // Change only the metadata record (e.g. move to / out of Recently Deleted). fn(meta) edits it in place.
+      async updateMeta(id, fn) {
+        const db = await open();
+        const t = db.transaction('docs', 'readwrite'), st = t.objectStore('docs');
+        const r = st.get(id);
+        r.onsuccess = () => { if (r.result) { fn(r.result); st.put(r.result); } };
+        return txDone(t);
+      },
+      /* Read-modify-write of one scan in a single transaction, so background work (OCR) can never overwrite
+         changes saved meanwhile. fn(meta, data) edits both in place; return false to skip the write. */
+      async update(id, fn) {
+        const db = await open();
+        const t = db.transaction(['docs', 'data'], 'readwrite');
+        const ms = t.objectStore('docs'), ds = t.objectStore('data');
+        const rm = ms.get(id), rd = ds.get(id);
+        let m, d, n = 0;
+        const both = () => {
+          if (++n < 2 || !m || !d) return;
+          if (fn(m, d) === false) return;
+          ms.put(m); ds.put(d);
+        };
+        rm.onsuccess = () => { m = rm.result; both(); };
+        rd.onsuccess = () => { d = rd.result; both(); };
         return txDone(t);
       },
       async getApp() { return (await this.getData(APP_KEY)) || { id: APP_KEY }; },
@@ -171,8 +213,129 @@
     return S.cvPromise;
   }
 
+  /* ---------- OCR (Tesseract.js, vendored in lib/ocr, Indonesian + English) ----------
+     Loaded on first use. Everything runs on the phone: the worker, the WASM core and the language files are all
+     local files, cached by the service worker. Results are stored on the page:
+       page.ocr = { text, words:[{t, b:[x0,y0,x1,y1]}], rev, at }   (word boxes normalised 0..1 to page.out)
+     `rev` is the page.rev the text was read from; a result is dropped if the page changed meanwhile. */
+  function loadScript(src) {
+    return new Promise((res, rej) => {
+      const s = document.createElement('script'); s.src = src;
+      s.onload = res; s.onerror = () => rej(new Error('Could not load ' + src));
+      document.head.appendChild(s);
+    });
+  }
+  function loadOCR() {
+    if (S.ocrPromise) return S.ocrPromise;
+    S.ocrPromise = (async () => {
+      if (!window.Tesseract) await loadScript('lib/ocr/tesseract.min.js');
+      const base = new URL('lib/ocr/', location.href).href;
+      const worker = await window.Tesseract.createWorker('ind+eng', 1, {
+        workerPath: base + 'worker.min.js', corePath: base, langPath: base.replace(/\/$/, ''),
+        workerBlobURL: false,  // a plain same-origin worker, so the service worker serves its files offline
+        cacheMethod: 'none',   // the service worker already caches the language files; don't store them twice
+        gzip: true,
+      });
+      await worker.setParameters({ preserve_interword_spaces: '1', user_defined_dpi: '300' });
+      S.ocr = worker;
+      return worker;
+    })().catch(e => { S.ocrPromise = null; throw e; });
+    return S.ocrPromise;
+  }
+
+  const rotBox = (b, k) => { const r = Smart.rotateRect({ x: b[0], y: b[1], w: b[2] - b[0], h: b[3] - b[1] }, k); return [r.x, r.y, r.x + r.w, r.y + r.h].map(v => Math.round(v * 1e4) / 1e4); };
+
+  async function ocrImage(blob) {
+    const worker = await loadOCR();
+    const img = await blobToImage(blob);
+    const c = drawScaled(img, img.naturalWidth, img.naturalHeight, 2000);
+    const { data } = await worker.recognize(c, {}, { text: true, blocks: true });
+    const W = c.width, H = c.height, r4 = v => Math.round(v * 1e4) / 1e4;
+    const words = Smart.wordsFromBlocks(data.blocks).map(w => ({ t: w.t, b: [r4(w.b[0] / W), r4(w.b[1] / H), r4(w.b[2] / W), r4(w.b[3] / H)] }));
+    return { text: (data.text || '').trim(), words, at: Date.now() };
+  }
+
+  /* Read the text of every page of these scans that has none yet, saving after each page. Fields (receipt
+     date/amount/place…) are worked out again for each scan; typed-in fields (fields.manual) are kept.
+     Scans with a default name get a name from the receipt. Returns the number of pages read. */
+  async function ocrDocs(ids, onProgress, shouldStop, onlyNew) {
+    let done = 0;
+    const jobs = [];
+    for (const id of ids) {
+      const pages = S.doc && S.doc.id === id ? S.doc.pages : ((await DB.getData(id)) || {}).pages || [];
+      pages.forEach(p => {
+        if (onlyNew && !p.rev) return;
+        if (!p.ocr || (p.ocr.rev || null) !== (p.rev || null)) jobs.push({ id, pageId: p.id, rev: p.rev || null, out: p.out });
+      });
+    }
+    const touched = new Set();
+    for (let k = 0; k < jobs.length; k++) {
+      if (shouldStop && shouldStop()) break;
+      const j = jobs[k];
+      if (onProgress) onProgress(k + 1, jobs.length);
+      let res;
+      try { res = await ocrImage(j.out); } catch (e) { dbg('ocr failed', e); throw e; }
+      res.rev = j.rev;
+      const apply = pages => {
+        const p = pages.find(q => q.id === j.pageId && (q.rev || null) === j.rev);
+        if (!p) return false;
+        p.ocr = res; return true;
+      };
+      if (S.doc && S.doc.id === j.id) { if (apply(S.doc.pages)) { touched.add(j.id); await persist(); } }
+      else await DB.update(j.id, (m, d) => { if (!apply(d.pages)) return false; Object.assign(m, metaOf({ ...m, pages: d.pages })); touched.add(j.id); });
+      done++;
+    }
+    for (const id of touched) await refreshFields(id);
+    return done;
+  }
+
+  /* Work out the receipt fields from the OCR text, per page (page.fields) and for the whole scan (doc.fields),
+     keeping anything typed in (fields.manual), and save them. */
+  async function refreshFields(id) {
+    const upd = d => {
+      const text = docText(d.pages);
+      if (!text) return null;
+      d.pages.forEach(p => {
+        if (p.ocr && p.ocr.text && !(p.fields && p.fields.manual)) p.fields = { ...Smart.extractFields(p.ocr.text), auto: true };
+      });
+      if (!(d.fields && d.fields.manual)) d.fields = { ...Smart.extractFields(text), auto: true };
+      if (Smart.isDefaultName(d.name)) {
+        const per = pageReceipts(d.pages);
+        const n = per.length >= 2 ? Smart.smartNameMulti(per.map(r => r.f)) : Smart.smartName(d.fields);
+        if (n) d.name = n;
+      }
+      return d;
+    };
+    if (S.doc && S.doc.id === id) {
+      const before = S.doc.name;
+      upd(S.doc);
+      await persist();
+      if (S.view === 'pages') { $('#docName').value = S.doc.name; if (before !== S.doc.name) toast(`Named “${S.doc.name}” from the receipt`); }
+      return;
+    }
+    await DB.update(id, (m, d) => {
+      const doc = { ...m, pages: d.pages };
+      if (!upd(doc)) return false;
+      Object.assign(m, metaOf(doc));
+    });
+  }
+
+  /* When a scan opens: quietly read the text of pages made with this version (they have a `rev`) that have none
+     yet, if the setting is on. Older pages are read on request (Details, Expenses), not behind the user's back. */
+  async function autoOcr(doc) {
+    if (getSet('autoOcr', '1') !== '1' || !doc || S.ocrBusy) return;
+    if (!doc.pages.some(p => p.rev && (!p.ocr || p.ocr.rev !== p.rev))) return;
+    S.ocrBusy = true;
+    const bar = $('#ocrStatus');
+    try {
+      await ocrDocs([doc.id], (i, n) => { if (S.doc && S.doc.id === doc.id && S.view === 'pages') { bar.hidden = false; bar.textContent = `Reading text… ${i} of ${n}`; } },
+        () => !(S.doc && S.doc.id === doc.id) || S.view === 'camera' || S.view === 'edit', true);
+    } catch (e) { dbg('auto OCR stopped', e); }
+    finally { S.ocrBusy = false; bar.hidden = true; }
+  }
+
   /* ---------- views ---------- */
-  const VIEWS = ['library', 'camera', 'edit', 'pages'];
+  const VIEWS = ['library', 'camera', 'edit', 'pages', 'expenses', 'sign'];
   function show(name) {
     S.view = name;
     VIEWS.forEach(v => { $('#view-' + v).hidden = v !== name; });
@@ -225,25 +388,28 @@
   async function openLibrary() {
     S.doc = null; S.queue = [];
     show('library');
-    let docs = [], failed = false;
-    try { docs = await DB.listDocs(); } catch (e) { failed = true; toast('Storage unavailable: ' + errMsg(e), 6000); }
-    docs.sort((a, b) => b.updated - a.updated);
-    const list = $('#docList'); list.innerHTML = '';
-    $('#emptyLib').hidden = docs.length > 0;
-    for (const d of docs) {
-      const row = document.createElement('button');
-      row.className = 'row'; row.dataset.id = d.id;
-      row.innerHTML = '<img alt=""><div class="meta"><div class="name"></div><div class="sub"></div></div><span class="chev">›</span>';
-      if (d.thumb) row.querySelector('img').src = d.thumb;
-      row.querySelector('.name').textContent = d.name;
-      row.querySelector('.sub').textContent = `${plural(d.count, 'page')} · ${fmtDate(d.updated)}`;
-      list.appendChild(row);
+    let all = [], failed = false;
+    try { all = await DB.listDocs(); } catch (e) { failed = true; toast('Storage unavailable: ' + errMsg(e), 6000); }
+    // Recently Deleted: anything there for more than TRASH_DAYS is deleted for good now.
+    const now = Date.now();
+    for (const m of all.filter(m => Smart.trashExpired(m, now))) {
+      try { await DB.remove(m.id); } catch (e) { dbg('purge failed', e); }
     }
+    all = all.filter(m => !Smart.trashExpired(m, now));
+    const docs = all.filter(m => !Smart.isTrashed(m)), trash = all.length - docs.length;
+    docs.sort((a, b) => b.updated - a.updated);
+    S.libDocs = docs;
+    renderLibList();
+    $('#emptyLib').hidden = docs.length > 0;
+    $('#libSearch').hidden = docs.length < 4;
+    $('#trashRow').hidden = !trash;
+    $('#trashCount').textContent = trash;
     $('#installTip').hidden = isStandalone() || getSet('tipDismissed', '0') === '1';
 
-    // Loss detection: the DB is empty but this app is known to have held scans.
-    if (docs.length) { setSet('hadData', '1'); setSet('docCount', String(docs.length)); }
-    const lost = !failed && !docs.length && getSet('hadData', '0') === '1' && Number(getSet('docCount', '0')) > 0;
+    // Loss detection: the DB is empty but this app is known to have held scans. (Scans in Recently Deleted
+    // count as held: they are still in the database.)
+    if (all.length) { setSet('hadData', '1'); setSet('docCount', String(all.length)); }
+    const lost = !failed && !all.length && getSet('hadData', '0') === '1' && Number(getSet('docCount', '0')) > 0;
     $('#lostPanel').hidden = !lost;
     if (lost) $('#emptyLib').hidden = true;
 
@@ -259,6 +425,131 @@
       : 'No backup yet';
   }
 
+  // The scan list, filtered by the search box (name, receipt place/amount/date and OCR text).
+  function renderLibList() {
+    const q = ($('#libSearch').value || '').trim().toLowerCase();
+    const list = $('#docList'); list.innerHTML = '';
+    let shown = 0;
+    for (const d of S.libDocs || []) {
+      if (q) {
+        const f = d.fields || {};
+        const hay = [d.name, f.place, f.date, f.plate, f.amount != null ? String(f.amount) : '', d.text].join(' ').toLowerCase();
+        if (!q.split(/\s+/).every(w => hay.includes(w))) continue;
+      }
+      shown++;
+      const row = document.createElement('button');
+      row.className = 'row'; row.dataset.id = d.id;
+      row.innerHTML = '<img alt=""><div class="meta"><div class="name"></div><div class="sub"></div></div><span class="chev">›</span>';
+      if (d.thumb) row.querySelector('img').src = d.thumb;
+      row.querySelector('.name').textContent = d.name;
+      const f = d.fields;
+      const money = f && f.amount != null ? ` · ${Smart.formatAmount(f.amount, f.currency)}` : '';
+      row.querySelector('.sub').textContent = `${plural(d.count, 'page')}${money} · ${fmtDate(d.updated)}`;
+      list.appendChild(row);
+    }
+    $('#noMatch').hidden = !q || shown > 0;
+  }
+
+  /* ---------- recently deleted ----------
+     Deleting a scan only marks it (`deletedAt`); it stays in the database for Smart.TRASH_DAYS days and can be
+     put back. A deleted page becomes its own one-page entry there, remembering where it came from. */
+  async function trashDoc(id) {
+    await DB.updateMeta(id, m => { m.deletedAt = Date.now(); });
+  }
+
+  async function untrashDoc(id) {
+    await DB.updateMeta(id, m => { delete m.deletedAt; delete m.fromDoc; delete m.fromIndex; m.updated = Date.now(); });
+  }
+
+  // Move page i of the open scan to Recently Deleted. The page is saved there first, then removed from the scan.
+  async function trashPage(i) {
+    const d = S.doc, p = d.pages[i]; if (!p) return;
+    const now = Date.now();
+    const t = { id: uid(), name: `${d.name} – page ${i + 1}`, created: now, updated: now, pages: [p],
+      deletedAt: now, fromDoc: d.id, fromIndex: i };
+    try {
+      await DB.save(metaOf(t), { id: t.id, pages: [p] });
+      if (!await DB.verify(t.id, 1)) throw new Error('could not be read back');
+    } catch (e) { toast(saveErrorText(e), 6000); return; }
+    d.pages.splice(i, 1);
+    if (!await persist()) { d.pages.splice(i, 0, p); try { await DB.remove(t.id); } catch { /* ignore */ } renderGrid(); return; }
+    renderGrid();
+    toast(`Page ${i + 1} moved to Recently Deleted`, 0, { label: 'Undo', run: () => restoreTrashed(t.id, true) });
+  }
+
+  // Put a Recently Deleted entry back: a single page goes back into its scan (if that scan still exists),
+  // anything else becomes a normal scan again.
+  async function restoreTrashed(id, quiet) {
+    try {
+      const meta = await DB.getMeta(id);
+      if (!meta) return;
+      if (meta.fromDoc) {
+        const home = await DB.getMeta(meta.fromDoc);
+        const data = await DB.getData(id);
+        if (home && !home.deletedAt && data && data.pages && data.pages.length) {
+          const pg = data.pages[0];
+          if (S.doc && S.doc.id === home.id) {
+            S.doc.pages.splice(Math.min(meta.fromIndex || 0, S.doc.pages.length), 0, pg);
+            if (!await persist()) return;
+            if (S.view === 'pages') renderGrid();
+          } else {
+            let ok = false;
+            await DB.update(home.id, (m, d) => {
+              d.pages.splice(Math.min(meta.fromIndex || 0, d.pages.length), 0, pg);
+              Object.assign(m, metaOf({ ...m, pages: d.pages, updated: Date.now() }));
+              ok = true;
+            });
+            if (!ok) throw new Error('the scan could not be updated');
+          }
+          await DB.remove(id);
+          if (!quiet) toast(`Page put back in “${home.name}”`);
+          return true;
+        }
+      }
+      await untrashDoc(id);
+      if (!quiet) toast(`“${meta.name}” is back`);
+      return true;
+    } catch (e) { toast('Could not put it back: ' + errMsg(e), 6000); return false; }
+  }
+
+  async function openTrash() {
+    let all = [];
+    try { all = (await DB.listDocs()).filter(Smart.isTrashed); } catch (e) { toast(errMsg(e)); return; }
+    all.sort((a, b) => b.deletedAt - a.deletedAt);
+    const id = openSheet('<h2>Recently Deleted</h2>' +
+      `<p class="muted">Deleted scans and pages are kept here for ${Smart.TRASH_DAYS} days, then removed for good.</p>` +
+      '<div id="trList" class="list"></div>' +
+      '<div class="row2"><button id="trEmpty" class="danger">Delete all now</button><button id="trClose" class="primary">Close</button></div>');
+    const list = $('#trList');
+    if (!all.length) list.innerHTML = '<p class="muted">Nothing here.</p>';
+    for (const m of all) {
+      const r = document.createElement('div'); r.className = 'row trrow';
+      r.innerHTML = '<img alt=""><div class="meta"><div class="name"></div><div class="sub"></div></div>' +
+        '<button data-a="put" class="primary">Put back</button><button data-a="del" class="danger" aria-label="Delete for good">✕</button>';
+      if (m.thumb) r.querySelector('img').src = m.thumb;
+      r.querySelector('.name').textContent = m.name;
+      const left = Smart.trashDaysLeft(m);
+      r.querySelector('.sub').textContent = `${plural(m.count, 'page')} · ${left ? plural(left, 'day') + ' left' : 'removed today'}`;
+      r.querySelector('[data-a="put"]').onclick = async () => { if (await restoreTrashed(m.id)) { r.remove(); refreshLibIfShown(); } };
+      r.querySelector('[data-a="del"]').onclick = async () => {
+        if (!confirm(`Delete “${m.name}” for good? This can’t be undone.`)) return;
+        try { await DB.remove(m.id); await noteDocCount(); r.remove(); refreshLibIfShown(); } catch (e) { toast('Delete failed: ' + errMsg(e)); }
+      };
+      list.appendChild(r);
+    }
+    $('#trEmpty').hidden = !all.length;
+    $('#trEmpty').onclick = async () => {
+      if (!confirm(`Delete ${plural(all.length, 'item')} for good? This can’t be undone.`)) return;
+      try { for (const m of all) await DB.remove(m.id); await noteDocCount(); } catch (e) { toast('Delete failed: ' + errMsg(e)); }
+      if (sheetIs(id)) closeSheet();
+      openLibrary();
+    };
+    $('#trClose').onclick = closeSheet;
+    S.sheetCancel = () => { if (S.libDirty) { S.libDirty = false; setTimeout(openLibrary, 0); } };
+  }
+  // The library under the sheet is refreshed once the sheet closes (refreshing now would close the sheet).
+  function refreshLibIfShown() { S.libDirty = true; }
+
   async function openDoc(id) {
     busy(true, 'Opening…');
     try {
@@ -272,11 +563,28 @@
     finally { busy(false); }
   }
 
+  /* Metadata record of a scan (the light `docs` store, listed on the library screen). Besides the basics it holds
+     `fields` (receipt fields from OCR, or typed in), `text` (OCR text of all pages, for search) and, for scans in
+     Recently Deleted, `deletedAt` (+ `fromDoc`/`fromIndex` for a single deleted page). */
+  function metaOf(d) {
+    const m = { id: d.id, name: d.name, created: d.created, updated: d.updated, count: d.pages.length, thumb: d.pages[0] ? d.pages[0].thumb : null };
+    if (d.fields) m.fields = d.fields;
+    // Several receipts in one scan (a batch of tickets): one expense per page that has an amount.
+    const per = pageReceipts(d.pages);
+    if (per.length >= 2) m.receipts = per;
+    const text = docText(d.pages);
+    if (text) m.text = text;
+    if (d.deletedAt) { m.deletedAt = d.deletedAt; if (d.fromDoc) { m.fromDoc = d.fromDoc; m.fromIndex = d.fromIndex; } }
+    return m;
+  }
+  const docText = pages => pages.map(p => (p.ocr && p.ocr.text) || '').join('\n').trim().slice(0, 6000);
+  const pageReceipts = pages => pages.map((p, i) => p.fields && p.fields.amount != null ? { n: i + 1, id: p.id, f: p.fields } : null).filter(Boolean);
+
   // Save the current doc, then read it back. Returns true when the data is safely stored.
   async function persist() {
     const d = S.doc; if (!d) return false;
     d.updated = Date.now(); d.count = d.pages.length; d.thumb = d.pages[0] ? d.pages[0].thumb : null;
-    const meta = { id: d.id, name: d.name, created: d.created, updated: d.updated, count: d.count, thumb: d.thumb };
+    const meta = metaOf(d);
     try {
       await DB.save(meta, { id: d.id, pages: d.pages });
       if (!await DB.verify(d.id, d.pages.length)) throw new Error('the saved scan could not be read back');
@@ -539,7 +847,7 @@
         filter: opts.filter || getSet('filter', 'natural'),
         rot: opts.rot || 0,
         pageIndex: opts.pageIndex == null ? null : opts.pageIndex,
-        pageId: opts.pageId || null,
+        pageId: opts.pageId || null, marks: opts.marks || null,
         mode: 'crop', warped: null, cache: {}, view: null,
       };
       setEditMode('crop');
@@ -570,9 +878,12 @@
       const c = e.srcCanvas;
       const small = drawScaled(c, c.width, c.height, 600);
       const id = small.getContext('2d').getImageData(0, 0, small.width, small.height);
-      const corners = CVOps.detectCorners(S.cv, id.data, small.width, small.height);
-      if (corners) e.corners = corners;
-      else { e.corners = DEFAULT_CORNERS(); toast('Couldn’t find the page edges — drag the corners to fit.'); }
+      const found = CVOps.detectQuad(S.cv, id.data, small.width, small.height);
+      dbg('detect', found ? `${found.method} score ${found.score}` : 'nothing');
+      if (found) {
+        e.corners = found.corners;
+        if (found.score < 0.45) toast('Check the corners — drag them if they’re off.');
+      } else { e.corners = DEFAULT_CORNERS(); toast('Couldn’t find the page edges — drag the corners to fit.'); }
     } catch (err) {
       e.corners = DEFAULT_CORNERS();
       toast('Auto-detect unavailable (' + errMsg(err) + '). Drag the corners.');
@@ -708,11 +1019,15 @@
     const out = e.cache[e.filter]; if (!out) return;
     busy(true, 'Saving page…');
     try {
-      const blob = await canvasToBlob(out, 'image/jpeg', 0.88);
+      // signatures placed on this page earlier are drawn again on the re-made page
+      const marks = e.marks || [];
+      const final = marks.length ? await drawMarks(out, marks, e.rot) : out;
+      const blob = await canvasToBlob(final, 'image/jpeg', 0.88);
       const page = {
         id: e.pageId || uid(), src: e.srcBlob, corners: e.corners, filter: e.filter, rot: e.rot,
-        out: blob, w: out.width, h: out.height, thumb: thumbOf(out),
+        out: blob, w: final.width, h: final.height, thumb: thumbOf(final), rev: uid(),
       };
+      if (marks.length) page.marks = marks;
       setSet('filter', e.filter);
       if (!S.doc) S.doc = { id: uid(), name: defaultName(), created: Date.now(), pages: [] };
       if (e.pageIndex != null && S.doc.pages[e.pageIndex]) S.doc.pages[e.pageIndex] = page;
@@ -737,6 +1052,7 @@
     show('pages');
     $('#docName').value = S.doc.name;
     renderGrid();
+    autoOcr(S.doc);
   }
 
   function renderGrid() {
@@ -757,19 +1073,21 @@
     const pages = S.doc.pages, p = pages[i]; if (!p) return;
     if (a === 'left' && i > 0) { [pages[i - 1], pages[i]] = [pages[i], pages[i - 1]]; }
     else if (a === 'right' && i < pages.length - 1) { [pages[i + 1], pages[i]] = [pages[i], pages[i + 1]]; }
-    else if (a === 'del') { if (!confirm('Delete page ' + (i + 1) + '?')) return; pages.splice(i, 1); }
+    else if (a === 'del') { await trashPage(i); return; }
     else if (a === 'rot') {
       busy(true, 'Rotating…');
       try {
         const img = await blobToImage(p.out);
         const c = rotateCanvas(drawScaled(img, img.naturalWidth, img.naturalHeight, 99999));
         p.out = await canvasToBlob(c, 'image/jpeg', 0.88);
-        p.w = c.width; p.h = c.height; p.thumb = thumbOf(c); p.rot = ((p.rot || 0) + 90) % 360;
+        p.w = c.width; p.h = c.height; p.thumb = thumbOf(c); p.rot = ((p.rot || 0) + 90) % 360; p.rev = uid();
+        // the recognised words turn with the page (signature marks keep their own rotation, see Smart.rotateRect)
+        if (p.ocr && p.ocr.words) p.ocr = { ...p.ocr, rev: p.rev, words: p.ocr.words.map(wd => ({ t: wd.t, b: rotBox(wd.b, 1) })) };
       } catch (e) { toast('Rotate failed: ' + errMsg(e)); } finally { busy(false); }
     }
     else if (a === 'edit') {
       S.origin = 'pages';
-      await startEdit(p.src, { pageIndex: i, corners: p.corners, filter: p.filter, rot: p.rot || 0, pageId: p.id });
+      await startEdit(p.src, { pageIndex: i, corners: p.corners, filter: p.filter, rot: p.rot || 0, pageId: p.id, marks: p.marks });
       return;
     }
     else if (a === 'view') { viewPage(p, i); return; }
@@ -780,12 +1098,428 @@
   function viewPage(p, i) {
     const url = URL.createObjectURL(p.out);
     openSheet('<img class="big" alt=""><div class="row2"><button id="vShare">Share page</button>' +
-      '<button id="vClose" class="primary">Close</button></div>');
+      '<button id="vSign">✍ Sign</button><button id="vClose" class="primary">Close</button></div>');
     $('#sheet img').src = url;
     S.sheetCancel = () => URL.revokeObjectURL(url);
     $('#vClose').onclick = closeSheet;
+    $('#vSign').onclick = () => { closeSheet(); openSign(i); };
     // The page image already exists, so sharing can run straight from this tap.
     $('#vShare').onclick = () => shareFile(p.out, `${safeFile(S.doc.name)} - page ${i + 1}.jpg`, 'image/jpeg');
+  }
+
+  /* ---------- details: receipt fields + recognised text ---------- */
+  const KIND_LABEL = { parking: 'Parking', receipt: 'Receipt' };
+  const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+  // The fields form, shared by the details sheet and the expenses list. Returns a getter for the edited values.
+  function fieldsForm(f) {
+    f = f || {};
+    const cur = f.currency || 'IDR';
+    const html =
+      '<div class="form2">' +
+      `<label>Type<select id="fKind"><option value="">—</option><option value="parking"${f.kind === 'parking' ? ' selected' : ''}>Parking</option>` +
+        `<option value="receipt"${f.kind === 'receipt' ? ' selected' : ''}>Receipt</option></select></label>` +
+      `<label>Amount<input id="fAmount" inputmode="decimal" autocomplete="off" value="${f.amount == null ? '' : esc(f.amount)}"></label>` +
+      `<label class="wide">Place<input id="fPlace" autocomplete="off" value="${esc(f.place)}"></label>` +
+      `<label>Date<input id="fDate" type="date" value="${esc(f.date)}"></label>` +
+      `<label>Time<input id="fTime" type="time" value="${esc(f.time)}"></label>` +
+      `<label>Currency<select id="fCur">${['IDR', 'USD', 'SGD', 'EUR'].map(c => `<option${c === cur ? ' selected' : ''}>${c}</option>`).join('')}</select></label>` +
+      `<label>Plate<input id="fPlate" autocomplete="off" value="${esc(f.plate)}"></label>` +
+      '</div>';
+    const get = () => {
+      const a = $('#fAmount').value.trim();
+      return {
+        ...f, kind: $('#fKind').value, place: $('#fPlace').value.trim(), date: $('#fDate').value, time: $('#fTime').value,
+        amount: a ? Smart.parseAmount(a) : null, currency: $('#fCur').value, plate: $('#fPlate').value.trim().toUpperCase(),
+        manual: true, auto: false,
+      };
+    };
+    return { html, get };
+  }
+
+  // target: null = the whole scan, or a page index (scans holding several receipts)
+  async function openDetails(target) {
+    const d = S.doc; if (!d) return;
+    const unread = d.pages.filter(p => !p.ocr || (p.ocr.rev || null) !== (p.rev || null)).length;
+    const text = docText(d.pages);
+    const multi = pageReceipts(d.pages).length >= 2;
+    if (multi && (target == null || !d.pages[target])) target = d.pages.findIndex(p => p.fields && p.fields.amount != null);
+    if (!multi) target = null;
+    const form = fieldsForm(target == null ? d.fields : d.pages[target].fields);
+    const pick = multi ? '<label>Receipt on<select id="dPage">' + d.pages.map((p, i) =>
+      `<option value="${i}"${i === target ? ' selected' : ''}>Page ${i + 1}${p.fields && p.fields.amount != null ? ' · ' + esc(Smart.formatAmount(p.fields.amount, p.fields.currency)) : ''}</option>`).join('') + '</select></label>' : '';
+    openSheet('<h2>Details</h2>' +
+      (unread ? `<div class="banner"><span>${plural(unread, 'page')} not read yet.</span><button id="dRead" class="primary">Read text</button></div>` : '') +
+      '<h3>Receipt</h3>' + pick + form.html +
+      '<div class="row2"><button id="dClose">Close</button><button id="dSave" class="primary">Save details</button></div>' +
+      '<h3>Text</h3>' +
+      (text ? '<textarea id="dText" class="ocrtext" readonly></textarea><div class="row2"><button id="dCopy">Copy text</button></div>'
+        : '<p class="muted">No text yet. Text is read on the phone, nothing is uploaded.</p>'));
+    if (text) $('#dText').value = text;
+    $('#dClose').onclick = closeSheet;
+    if ($('#dPage')) $('#dPage').onchange = ev => openDetails(Number(ev.target.value));
+    $('#dSave').onclick = async () => {
+      if (target == null) d.fields = form.get(); else d.pages[target].fields = form.get();
+      if (await persist()) { closeSheet(); toast('Details saved'); }
+    };
+    if ($('#dCopy')) $('#dCopy').onclick = async () => {
+      try { await navigator.clipboard.writeText(text); toast('Text copied'); }
+      catch { const t = $('#dText'); t.removeAttribute('readonly'); t.select(); document.execCommand('copy'); t.setAttribute('readonly', ''); toast('Text copied'); }
+    };
+    if ($('#dRead')) $('#dRead').onclick = () => readWithProgress([d.id]).then(() => openDetails());
+  }
+
+  // Run OCR on these scans behind the busy overlay, with a Stop button.
+  async function readWithProgress(ids) {
+    if (S.ocrBusy) { toast('Already reading text, one moment…'); return; }
+    S.ocrBusy = true;
+    let stop = false;
+    busy(true, 'Loading text reader…', () => { stop = true; busy(true, 'Stopping…'); });
+    try {
+      await sleep(30);
+      const n = await ocrDocs(ids, (i, total) => { if (!stop) busy(true, `Reading text… page ${i} of ${total}`); }, () => stop);
+      if (n) toast(`Read ${plural(n, 'page')}`);
+    } catch (e) {
+      toast('Couldn’t read the text: ' + errMsg(e), 6000);
+    } finally { S.ocrBusy = false; busy(false); }
+  }
+
+  /* ---------- expenses ----------
+     An expense entry is one receipt: a whole scan (its doc fields), or one page of a scan that holds several
+     receipts (meta.receipts, e.g. a batch of parking tickets scanned in one go). */
+  const isExpenseFields = f => !!f && (f.amount != null || !!KIND_LABEL[f.kind]);
+  function expenseEntries(docs) {
+    const out = [];
+    for (const m of docs) {
+      if (m.receipts && m.receipts.length >= 2) {
+        for (const r of m.receipts) out.push({ key: m.id + ':' + r.id, docId: m.id, pageId: r.id, f: r.f, name: `${m.name} · page ${r.n}`, count: 1, thumb: m.thumb, created: m.created });
+      } else if (isExpenseFields(m.fields)) out.push({ key: m.id, docId: m.id, pageId: null, f: m.fields, name: m.name, count: m.count, thumb: m.thumb, created: m.created });
+    }
+    return out;
+  }
+  const monthOf = e => { if (e.f.date) return e.f.date.slice(0, 7); const d = new Date(e.created); return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}`; };
+  function monthLabel(ym) {
+    const [y, mo] = ym.split('-').map(Number);
+    try { return new Date(y, mo - 1, 1).toLocaleDateString([], { month: 'long', year: 'numeric' }); } catch { return ym; }
+  }
+
+  async function openExpenses() {
+    show('expenses');
+    let docs = [];
+    try { docs = (await DB.listDocs()).filter(m => !Smart.isTrashed(m)); } catch (e) { toast(errMsg(e)); }
+    S.expDocs = docs;
+    S.expEntries = expenseEntries(docs);
+    const months = [...new Set(S.expEntries.map(monthOf))].sort().reverse();
+    const sel = $('#expMonth'), keep = sel.value;
+    sel.innerHTML = '<option value="all">All months</option>' + months.map(m => `<option value="${m}">${esc(monthLabel(m))}</option>`).join('');
+    sel.value = months.includes(keep) ? keep : 'all';
+    renderExpenses();
+  }
+
+  function expenseRows() {
+    const month = $('#expMonth').value, kind = $('#expKind').value;
+    return (S.expEntries || [])
+      .filter(e => month === 'all' || monthOf(e) === month)
+      .filter(e => kind === 'all' || e.f.kind === kind)
+      .sort((a, b) => ((a.f.date || '') + (a.f.time || '')).localeCompare((b.f.date || '') + (b.f.time || '')) || a.created - b.created);
+  }
+
+  function renderExpenses() {
+    const rows = expenseRows();
+    const list = $('#expList'); list.innerHTML = '';
+    for (const e of rows) {
+      const f = e.f;
+      const r = document.createElement('button'); r.className = 'row exprow'; r.dataset.key = e.key;
+      r.innerHTML = '<img alt=""><div class="meta"><div class="name"></div><div class="sub"></div></div><div class="amt"></div>';
+      if (e.thumb) r.querySelector('img').src = e.thumb;
+      r.querySelector('.name').textContent = f.place || e.name;
+      r.querySelector('.sub').textContent = [f.date ? fmtDay(f.date) : 'no date', f.time, KIND_LABEL[f.kind], f.plate].filter(Boolean).join(' · ');
+      r.querySelector('.amt').textContent = f.amount != null ? Smart.formatAmount(f.amount, f.currency) : '—';
+      if (f.amount == null || !f.date) r.classList.add('warn');
+      list.appendChild(r);
+    }
+    const totals = Smart.totalsByCurrency(rows.map(e => ({ fields: e.f })));
+    const tot = Object.keys(totals).map(c => Smart.formatAmount(totals[c], c)).join(' + ') || Smart.formatAmount(0, 'IDR');
+    $('#expSummary').textContent = `${plural(rows.length, 'receipt')} · Total ${tot}`;
+    const unread = (S.expDocs || []).filter(m => !m.fields);
+    $('#expUnread').hidden = !unread.length;
+    $('#expUnreadText').textContent = `${plural(unread.length, 'scan')} not read yet.`;
+    const others = (S.expDocs || []).filter(m => m.fields && !isExpenseFields(m.fields) && !m.receipts).length;
+    $('#expEmpty').hidden = rows.length > 0;
+    $('#expEmpty').textContent = (S.expDocs || []).length
+      ? 'No receipts here yet.' + (others ? ` ${plural(others, 'scan')} had no receipt details.` : '')
+      : 'No scans yet.';
+    $('#expExport').disabled = !rows.length;
+  }
+  function fmtDay(iso) {
+    const [y, m, d] = iso.split('-').map(Number);
+    try { return new Date(y, m - 1, d).toLocaleDateString([], { day: 'numeric', month: 'short', year: 'numeric' }); } catch { return iso; }
+  }
+
+  // Correct one receipt. Page receipts are saved on the page, whole-scan receipts in the scan's metadata.
+  async function editExpense(key) {
+    const e = (S.expEntries || []).find(x => x.key === key); if (!e) return;
+    const form = fieldsForm(e.f);
+    openSheet('<h2></h2>' + form.html +
+      '<div class="row2"><button id="eOpen">Open scan</button><button id="eSave" class="primary">Save</button></div>');
+    $('#sheet h2').textContent = e.name;
+    $('#eOpen').onclick = () => { closeSheet(); openDoc(e.docId); };
+    $('#eSave').onclick = async () => {
+      const f = form.get();
+      try {
+        if (e.pageId) {
+          let ok = false;
+          await DB.update(e.docId, (m, d) => {
+            const p = d.pages.find(q => q.id === e.pageId); if (!p) return false;
+            p.fields = f; Object.assign(m, metaOf({ ...m, pages: d.pages, updated: Date.now() })); ok = true;
+          });
+          if (!ok) throw new Error('that page is gone');
+        } else await DB.updateMeta(e.docId, x => { x.fields = f; x.updated = Date.now(); });
+      } catch (err) { toast('Could not save: ' + errMsg(err)); return; }
+      closeSheet(); openExpenses();
+    };
+  }
+
+  function openExpenseExport() {
+    const rows = expenseRows(); if (!rows.length) return;
+    const month = $('#expMonth').value;
+    const now = new Date();
+    const base = 'Expenses ' + (month === 'all' ? `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}` : month);
+    const id = openSheet('<h2>Export expenses</h2>' +
+      `<p class="muted">${esc($('#expSummary').textContent)}</p>` +
+      '<div class="seg" id="eeKind"><button data-k="csv" class="on">Spreadsheet (CSV)</button><button data-k="zip">CSV + receipts PDF</button></div>' +
+      '<div id="eeResult" class="result"></div>' +
+      '<div class="row2"><button id="eeClose">Close</button><button id="eeMake" class="primary">Create</button></div>');
+    let kind = 'csv';
+    const reset = () => { $('#eeResult').textContent = ''; $('#eeMake').textContent = 'Create'; $('#eeMake').onclick = make; };
+    $('#eeKind').onclick = ev => { const b = ev.target.closest('[data-k]'); if (!b) return; kind = b.dataset.k;
+      document.querySelectorAll('#eeKind button').forEach(x => x.classList.toggle('on', x === b)); reset(); };
+    $('#eeClose').onclick = closeSheet;
+    async function make() {
+      busy(true, 'Preparing…');
+      try {
+        const csv = Smart.expensesCSV(rows.map(e => ({ fields: e.f, name: e.name, count: e.count })));
+        let res;
+        if (kind === 'csv') res = { blob: new Blob([csv], { type: 'text/csv' }), name: base + '.csv', type: 'text/csv' };
+        else {
+          // the receipts in the same order as the spreadsheet: one page per page receipt, all pages of a scan receipt
+          const pages = [], cache = {};
+          for (const e of rows) {
+            const d = cache[e.docId] || (cache[e.docId] = await DB.getData(e.docId));
+            if (!d || !d.pages) continue;
+            if (e.pageId) { const p = d.pages.find(q => q.id === e.pageId); if (p) pages.push(p); } else pages.push(...d.pages);
+          }
+          const pdf = await buildPdf(pages, 'fit', QUALITY.med, (i, n) => busy(true, `Receipt page ${i} of ${n}…`));
+          const zip = Backup.createZipWriter();
+          await zip.add(base + '.csv', csv);
+          await zip.add(base + ' receipts.pdf', pdf);
+          res = { blob: zip.finish(), name: base + '.zip', type: 'application/zip' };
+        }
+        if (!sheetIs(id)) return;
+        $('#eeResult').textContent = `${res.name} · ${fmtSize(res.blob.size)} — ready`;
+        $('#eeMake').textContent = 'Share / Save';
+        $('#eeMake').onclick = () => shareFile(res.blob, res.name, res.type);
+      } catch (e) { toast('Export failed: ' + errMsg(e)); }
+      finally { busy(false); }
+    }
+    reset();
+  }
+
+  /* ---------- signatures ----------
+     The signature is drawn once with a finger and kept in the `_app` record (PNG data URL, black ink).
+     Placing it on a page adds a mark to the page: { kind:'sig', img (tinted PNG), x, y, w, h, rot } with the
+     rectangle normalised to the page as it looked then (rotation `rot`). The mark is burned into page.out and
+     drawn again whenever the page is re-made from the original photo (re-edit), see drawMarks. */
+  function loadImg(src) {
+    return new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = () => rej(new Error('bad image')); i.src = src; });
+  }
+
+  // A copy of `canvas` with the marks drawn on it. `rot` is the page rotation the canvas is in.
+  async function drawMarks(canvas, marks, rot) {
+    const c = document.createElement('canvas'); c.width = canvas.width; c.height = canvas.height;
+    const g = c.getContext('2d'); g.drawImage(canvas, 0, 0);
+    for (const m of marks || []) {
+      if (!Smart.validMark(m)) continue;
+      const k = Smart.rotSteps(m.rot || 0, rot || 0), r = Smart.rotateRect(m, k);
+      const img = await loadImg(m.img);
+      const x = r.x * c.width, y = r.y * c.height, w = r.w * c.width, h = r.h * c.height;
+      g.save();
+      g.translate(x + w / 2, y + h / 2); g.rotate(k * Math.PI / 2);
+      const dw = k % 2 ? h : w, dh = k % 2 ? w : h;
+      g.drawImage(img, -dw / 2, -dh / 2, dw, dh);
+      g.restore();
+    }
+    return c;
+  }
+
+  async function getSignature() { try { return (await DB.getApp()).signature || null; } catch { return null; } }
+
+  // The drawing pad. Resolves with a trimmed PNG data URL, or null.
+  function drawSignature() {
+    return new Promise(resolve => {
+      openSheet('<h2>Draw your signature</h2><canvas id="pad" class="pad"></canvas>' +
+        '<p class="muted">Sign with your finger. It is kept only on this phone (and in your backups).</p>' +
+        '<div class="row2"><button id="padClear">Clear</button><button id="padUse" class="primary">Use signature</button></div>');
+      const cv = $('#pad'), dpr = window.devicePixelRatio || 1;
+      const r = cv.getBoundingClientRect();
+      cv.width = Math.round(r.width * dpr); cv.height = Math.round(r.height * dpr);
+      const g = cv.getContext('2d');
+      g.scale(dpr, dpr); g.lineCap = 'round'; g.lineJoin = 'round'; g.strokeStyle = '#000';
+      let last = null, drawn = false, done = false;
+      const pos = ev => { const b = cv.getBoundingClientRect(); return [ev.clientX - b.left, ev.clientY - b.top, ev.pressure || 0.5]; };
+      cv.onpointerdown = ev => { cv.setPointerCapture(ev.pointerId); last = pos(ev); ev.preventDefault(); };
+      cv.onpointermove = ev => {
+        if (!last) return;
+        const p = pos(ev);
+        g.lineWidth = 2.2 + 1.6 * (ev.pointerType === 'pen' ? p[2] : 0.5);
+        g.beginPath(); g.moveTo(last[0], last[1]); g.lineTo(p[0], p[1]); g.stroke();
+        last = p; drawn = true;
+      };
+      cv.onpointerup = cv.onpointercancel = () => { last = null; };
+      $('#padClear').onclick = () => { g.clearRect(0, 0, cv.width, cv.height); drawn = false; };
+      S.sheetCancel = () => { if (!done) { done = true; resolve(null); } };
+      $('#padUse').onclick = () => {
+        if (!drawn) { toast('Draw your signature first'); return; }
+        // trim to the ink, with a small margin
+        const d = g.getImageData(0, 0, cv.width, cv.height).data;
+        let x0 = cv.width, y0 = cv.height, x1 = 0, y1 = 0;
+        for (let y = 0; y < cv.height; y++) for (let x = 0; x < cv.width; x++) {
+          if (d[(y * cv.width + x) * 4 + 3] > 20) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+        }
+        const m = Math.round(6 * dpr);
+        x0 = Math.max(0, x0 - m); y0 = Math.max(0, y0 - m); x1 = Math.min(cv.width - 1, x1 + m); y1 = Math.min(cv.height - 1, y1 + m);
+        const t = document.createElement('canvas'); t.width = x1 - x0 + 1; t.height = y1 - y0 + 1;
+        t.getContext('2d').drawImage(cv, x0, y0, t.width, t.height, 0, 0, t.width, t.height);
+        done = true; closeSheet(); resolve(t.toDataURL('image/png'));
+      };
+    });
+  }
+
+  function tint(dataUrl, color) {
+    return loadImg(dataUrl).then(img => {
+      const c = document.createElement('canvas'); c.width = img.naturalWidth; c.height = img.naturalHeight;
+      const g = c.getContext('2d'); g.drawImage(img, 0, 0);
+      g.globalCompositeOperation = 'source-in'; g.fillStyle = color; g.fillRect(0, 0, c.width, c.height);
+      return c.toDataURL('image/png');
+    });
+  }
+
+  async function openSign(i) {
+    const p = S.doc && S.doc.pages[i]; if (!p) return;
+    let sig = await getSignature();
+    if (!sig) { sig = await drawSignature(); if (!sig) return; await DB.putApp({ signature: sig }).catch(e => dbg('save signature failed', e)); }
+    S.sign = { i, sig, color: getSet('sigColor', '#111111'), url: URL.createObjectURL(p.out), box: null };
+    show('sign');
+    $('#sigRemove').hidden = !(p.marks && p.marks.length);
+    document.querySelectorAll('#sigColors .chip').forEach(b => b.classList.toggle('on', b.dataset.c === S.sign.color));
+    const pg = $('#signPage');
+    pg.onload = () => layoutSign(true);
+    pg.src = S.sign.url;
+    $('#sigImg').src = await tint(sig, S.sign.color);
+  }
+
+  // Box position in page fractions; placed bottom-right, 35% of the page width, on first layout.
+  function layoutSign(initial) {
+    const s = S.sign; if (!s) return;
+    const pg = $('#signPage'), stage = $('#signStage').getBoundingClientRect();
+    const iw = pg.naturalWidth, ih = pg.naturalHeight; if (!iw) return;
+    const sc = Math.min((stage.width - 24) / iw, (stage.height - 24) / ih);
+    const w = iw * sc, h = ih * sc;
+    s.view = { x: (stage.width - w) / 2, y: (stage.height - h) / 2, w, h };
+    Object.assign(pg.style, { left: s.view.x + 'px', top: s.view.y + 'px', width: w + 'px', height: h + 'px' });
+    if (initial || !s.box) {
+      const si = $('#sigImg'), ar = (si.naturalHeight || 1) / (si.naturalWidth || 3);
+      const bw = 0.35, bh = bw * w * ar / h;
+      s.box = { x: 0.58, y: Math.min(0.8, 0.95 - bh), w: bw, h: bh };
+    }
+    placeSigBox();
+  }
+  function placeSigBox() {
+    const s = S.sign, v = s.view, b = s.box;
+    Object.assign($('#sigBox').style, { left: v.x + b.x * v.w + 'px', top: v.y + b.y * v.h + 'px', width: b.w * v.w + 'px', height: b.h * v.h + 'px' });
+  }
+
+  (function wireSignDrag() {
+    const box = $('#sigBox');
+    let mode = null, start = null;
+    box.addEventListener('pointerdown', ev => {
+      const s = S.sign; if (!s || !s.view) return;
+      mode = ev.target.classList.contains('sighandle') ? 'size' : 'move';
+      start = { x: ev.clientX, y: ev.clientY, b: { ...s.box } };
+      box.setPointerCapture(ev.pointerId); ev.preventDefault();
+    });
+    box.addEventListener('pointermove', ev => {
+      const s = S.sign; if (!mode || !s) return;
+      const dx = (ev.clientX - start.x) / s.view.w, dy = (ev.clientY - start.y) / s.view.h, b = start.b;
+      if (mode === 'move') {
+        s.box.x = Math.min(1 - b.w * 0.5, Math.max(-b.w * 0.5, b.x + dx));
+        s.box.y = Math.min(1 - b.h * 0.5, Math.max(-b.h * 0.5, b.y + dy));
+      } else { // keep the signature's proportions
+        const nw = Math.min(1, Math.max(0.06, b.w + dx));
+        s.box.w = nw; s.box.h = b.h * nw / b.w;
+      }
+      placeSigBox();
+    });
+    const end = () => { mode = null; };
+    box.addEventListener('pointerup', end); box.addEventListener('pointercancel', end);
+  })();
+
+  function closeSign() {
+    if (S.sign) URL.revokeObjectURL(S.sign.url);
+    S.sign = null;
+    openPages();
+  }
+
+  async function applySign() {
+    const s = S.sign, p = S.doc && S.doc.pages[s.i]; if (!s || !p) return;
+    busy(true, 'Signing…'); await sleep(20);
+    try {
+      const b = s.box;
+      const mark = { kind: 'sig', img: $('#sigImg').src, x: b.x, y: b.y, w: b.w, h: b.h, rot: p.rot || 0 };
+      const img = await blobToImage(p.out);
+      const base = drawScaled(img, img.naturalWidth, img.naturalHeight, 99999);
+      const c = await drawMarks(base, [mark], p.rot || 0);
+      p.out = await canvasToBlob(c, 'image/jpeg', 0.88);
+      p.thumb = thumbOf(c); p.w = c.width; p.h = c.height;
+      p.marks = (p.marks || []).concat(mark);
+      p.rev = uid();
+      if (p.ocr) p.ocr = { ...p.ocr, rev: p.rev }; // the text didn't move
+      if (!await persist()) return;
+      toast('Signed');
+    } catch (e) { toast('Could not sign: ' + errMsg(e)); return; }
+    finally { busy(false); }
+    closeSign();
+  }
+
+  // Remove every signature from the page by making it again from the original photo.
+  async function removeSigns() {
+    const s = S.sign, p = S.doc && S.doc.pages[s.i]; if (!s || !p) return;
+    if (!confirm('Remove all signatures from this page?')) return;
+    busy(true, 'Removing signatures…'); await sleep(20);
+    try {
+      await loadCV();
+      const img = await blobToImage(p.src);
+      const sc = drawScaled(img, img.naturalWidth, img.naturalHeight, 2800);
+      const id = sc.getContext('2d').getImageData(0, 0, sc.width, sc.height);
+      const wp = CVOps.warp(S.cv, id.data, sc.width, sc.height, p.corners || [[0, 0], [1, 0], [1, 1], [0, 1]], 2400);
+      let c = document.createElement('canvas'); c.width = wp.width; c.height = wp.height;
+      c.getContext('2d').putImageData(new ImageData(wp.data, wp.width, wp.height), 0, 0);
+      for (let k = 0; k < ((p.rot || 0) / 90) % 4; k++) c = rotateCanvas(c);
+      if (p.filter && p.filter !== 'original') {
+        const d = c.getContext('2d').getImageData(0, 0, c.width, c.height);
+        const f = CVOps.filter(S.cv, d.data, c.width, c.height, p.filter);
+        c = document.createElement('canvas'); c.width = f.width; c.height = f.height;
+        c.getContext('2d').putImageData(new ImageData(f.data, f.width, f.height), 0, 0);
+      }
+      p.out = await canvasToBlob(c, 'image/jpeg', 0.88);
+      p.thumb = thumbOf(c); p.w = c.width; p.h = c.height;
+      delete p.marks; p.rev = uid();
+      if (p.ocr) p.ocr = { ...p.ocr, rev: p.rev };
+      if (!await persist()) return;
+      toast('Signatures removed');
+    } catch (e) { toast('Could not remove: ' + errMsg(e)); return; }
+    finally { busy(false); }
+    closeSign();
   }
 
   /* ---------- sheet ---------- */
@@ -835,16 +1569,22 @@
   /* ---------- export (PDF / images) ---------- */
   const QUALITY = { high: { maxDim: 2400, q: 0.85 }, med: { maxDim: 1700, q: 0.7 }, low: { maxDim: 1200, q: 0.55 } };
 
+  // One page as JPEG data URL at a quality level ({maxDim, q}).
+  async function pageJpeg(p, Q) {
+    const img = await blobToImage(p.out);
+    const c = drawScaled(img, img.naturalWidth, img.naturalHeight, Q.maxDim);
+    return { url: c.toDataURL('image/jpeg', Q.q), width: c.width, height: c.height };
+  }
+
+  // qual: a QUALITY key or a {maxDim, q} level
   async function buildPdf(pages, size, qual, onProgress) {
-    const Q = QUALITY[qual] || QUALITY.high;
+    const Q = typeof qual === 'object' && qual ? qual : (QUALITY[qual] || QUALITY.high);
     const { jsPDF } = window.jspdf;
     let pdf = null;
     for (let i = 0; i < pages.length; i++) {
       if (onProgress) onProgress(i + 1, pages.length);
       await sleep(20);
-      const img = await blobToImage(pages[i].out);
-      const c = drawScaled(img, img.naturalWidth, img.naturalHeight, Q.maxDim);
-      const url = c.toDataURL('image/jpeg', Q.q);
+      const c = await pageJpeg(pages[i], Q), url = c.url;
       const land = c.width > c.height;
       let pw, ph;
       if (size === 'fit') { const s = 842 / Math.max(c.width, c.height); pw = c.width * s; ph = c.height * s; }
@@ -858,9 +1598,44 @@
       const sc = Math.min(pw / c.width, ph / c.height);
       const iw = c.width * sc, ih = c.height * sc;
       pdf.addImage(url, 'JPEG', (pw - iw) / 2, (ph - ih) / 2, iw, ih);
+      try { Smart.pdfTextLayer(pdf, pages[i].ocr, (pw - iw) / 2, (ph - ih) / 2, iw, ih); } catch (e) { dbg('text layer failed', e); }
     }
     return pdf.output('blob');
   }
+
+  /* The best-looking PDF that fits under `target` bytes. The size at each level is estimated from the JPEG sizes
+     (they are almost all of the PDF), the levels are searched with Smart.fitSearch, then the real PDF is built and,
+     if it still came out too big, the next smaller level is tried. Returns {blob, fits, level}. */
+  async function buildPdfFit(pages, size, target, onProgress) {
+    const L = Smart.SIZE_LEVELS;
+    const textBytes = pages.reduce((s, p) => s + (p.ocr && p.ocr.words ? p.ocr.words.length * 40 : 0), 0);
+    const overhead = 3000 + pages.length * 1500 + textBytes;
+    let step = 0;
+    const measure = async lv => {
+      let bytes = overhead;
+      for (let i = 0; i < pages.length; i++) {
+        if (onProgress) onProgress(`Finding the best quality… ${++step}`);
+        await sleep(0);
+        bytes += Math.round((await pageJpeg(pages[i], lv)).url.length * 0.75);
+      }
+      return bytes;
+    };
+    let { index, fits } = await Smart.fitSearch(L, measure, target);
+    for (;;) {
+      const blob = await buildPdf(pages, size, L[index], (i, n) => onProgress && onProgress(`Page ${i} of ${n}…`));
+      if (blob.size <= target || index === L.length - 1) return { blob, fits: blob.size <= target, level: index };
+      index++;
+    }
+  }
+
+  // A PDF with the saved quality setting, which may be "fit under N MB".
+  function pdfWithSavedQuality(pages, size, onProgress) {
+    if (getSet('pdfqual', 'high') === 'fit') {
+      return buildPdfFit(pages, size, fitTarget(), t => onProgress && onProgress(t)).then(r => r.blob);
+    }
+    return buildPdf(pages, size, getSet('pdfqual', 'high'), (i, n) => onProgress && onProgress(`page ${i} of ${n}`));
+  }
+  const fitTarget = () => Math.max(0.1, Number(getSet('fitMB', '2')) || 2) * 1e6; // MB as upload forms count them
 
   // One page as an image Blob. JPG "high" reuses the stored bytes untouched.
   async function pageImage(p, fmt, qual) {
@@ -887,7 +1662,8 @@
         `<option value="jpg"${sel('jpg', fmt)}>JPG</option><option value="png"${sel('png', fmt)}>PNG (much larger files)</option></select></label>` +
       '<label id="xQualL">Quality<select id="xQual">' +
         `<option value="high"${sel('high', qual)}>High (larger file)</option><option value="med"${sel('med', qual)}>Medium</option>` +
-        `<option value="low"${sel('low', qual)}>Small file</option></select></label>` +
+        `<option value="low"${sel('low', qual)}>Small file</option><option value="fit"${sel('fit', qual)}>Fit under a size…</option></select></label>` +
+      `<label id="xFitL">Must be under<span class="inrow"><input id="xFit" inputmode="decimal" autocomplete="off" value="${esc(getSet('fitMB', '2'))}"> MB</span></label>` +
       `<label id="xWhichL">Pages<select id="xWhich"><option value="all">All ${n} pages</option><option value="pick">Choose pages…</option></select></label>` +
       '<div id="xPick" class="pick" hidden></div>' +
       '<div id="xResult" class="result"></div>' +
@@ -911,8 +1687,9 @@
     };
     $('#xKind').onclick = ev => { const b = ev.target.closest('[data-k]'); if (b) { S.exp.kind = b.dataset.k; syncExport(); } };
     $('#xWhich').onchange = () => { pick.hidden = $('#xWhich').value !== 'pick'; resetExport(); };
-    $('#xSize').onchange = $('#xQual').onchange = resetExport;
-    $('#xFmt').onchange = syncExport;
+    $('#xSize').onchange = resetExport;
+    $('#xQual').onchange = $('#xFmt').onchange = syncExport;
+    $('#xFit').oninput = resetExport;
     $('#xClose').onclick = closeSheet;
     syncExport();
   }
@@ -923,6 +1700,11 @@
     $('#xSizeL').hidden = img; $('#xFmtL').hidden = !img;
     $('#xQualL').hidden = img && $('#xFmt').value === 'png';
     $('#xQual option[value="high"]').textContent = img ? 'High (original image)' : 'High (larger file)';
+    // "fit under a size" is for PDFs (upload forms); for images it falls back to Medium
+    const fitOpt = $('#xQual option[value="fit"]');
+    fitOpt.hidden = fitOpt.disabled = img;
+    if (img && $('#xQual').value === 'fit') $('#xQual').value = 'med';
+    $('#xFitL').hidden = img || $('#xQual').value !== 'fit';
     resetExport();
   }
 
@@ -946,7 +1728,16 @@
     busy(true, 'Preparing…');
     try {
       let res;
-      if (kind === 'pdf') {
+      if (kind === 'pdf' && qual === 'fit') {
+        const mb = Smart.parseAmount($('#xFit').value);
+        if (!mb || mb <= 0) { toast('Enter a size in MB, for example 2'); return; }
+        setSet('fitMB', String(mb));
+        const size = $('#xSize').value; setSet('pdfsize', size);
+        const r = await buildPdfFit(pages, size, mb * 1e6, t => busy(true, t));
+        res = { blob: r.blob, name: base + '.pdf', type: 'application/pdf',
+          label: r.fits ? `${plural(pages.length, 'page')} · PDF · fits under ${mb} MB` : `Smallest possible is still over ${mb} MB · PDF` };
+        if (!r.fits) toast(`Even at the lowest quality this PDF is ${fmtSize(r.blob.size)}. Try fewer pages.`, 7000);
+      } else if (kind === 'pdf') {
         const size = $('#xSize').value; setSet('pdfsize', size);
         const blob = await buildPdf(pages, size, qual, (i, n) => busy(true, `Page ${i} of ${n}…`));
         res = { blob, name: base + '.pdf', type: 'application/pdf', label: `${plural(pages.length, 'page')} · PDF` };
@@ -995,8 +1786,8 @@
       if (await shareFile(pdf.blob, pdf.name, 'application/pdf')) { closeSheet(); toast('PDF copy saved'); }
     };
     try {
-      const blob = await buildPdf(doc.pages, getSet('pdfsize', 'a4'), getSet('pdfqual', 'high'), (i, n) => {
-        if (sheetIs(id)) $('#oInfo').textContent = `Preparing PDF… page ${i} of ${n}`;
+      const blob = await pdfWithSavedQuality(doc.pages, getSet('pdfsize', 'a4'), t => {
+        if (sheetIs(id)) $('#oInfo').textContent = `Preparing PDF… ${t}`;
       });
       if (!sheetIs(id)) return;
       pdf = { blob, name: safeFile(doc.name) + '.pdf' };
@@ -1019,7 +1810,8 @@
     busy(true, 'Preparing backup…');
     await sleep(30);
     try {
-      const metas = await DB.listDocs();
+      // Recently Deleted is left out: those scans are on their way out.
+      const metas = (await DB.listDocs()).filter(m => !Smart.isTrashed(m));
       if (!metas.length) { toast('There are no scans to back up yet.'); return; }
       metas.sort((a, b) => a.created - b.created);
       const builtAt = Date.now();
@@ -1075,7 +1867,10 @@
       plan.problems.forEach(p => summary.failed.push(`${p.name}: ${p.reason}`));
       if (!plan.docs.length) throw new Error('The backup contains no scans that can be restored.');
 
-      const existing = new Set((await DB.listDocs()).map(d => d.id));
+      const allMetas = await DB.listDocs();
+      // Only live scans count as "already here"; one sitting in Recently Deleted is restored next to it.
+      const existing = new Set(allMetas.filter(m => !Smart.isTrashed(m)).map(d => d.id));
+      const trashedIds = new Set(allMetas.filter(Smart.isTrashed).map(d => d.id));
       const wasEmpty = existing.size === 0;
       const conflicts = plan.docs.filter(d => existing.has(d.id)).length;
       let mode = 'skip';
@@ -1099,15 +1894,20 @@
             const out = new Blob([await Backup.entryData(file, index.get(p.out))], { type: 'image/jpeg' });
             const img = await blobToImage(out); // proves the image decodes
             const src = p.src ? new Blob([await Backup.entryData(file, index.get(p.src))], { type: 'image/jpeg' }) : out;
-            pages.push({
+            const page = {
               id: p.id || uid(), src, corners: p.corners, filter: p.filter, rot: p.rot, out,
               w: img.naturalWidth, h: img.naturalHeight,
               thumb: drawScaled(img, img.naturalWidth, img.naturalHeight, 260).toDataURL('image/jpeg', 0.7),
-            });
+              rev: uid(),
+            };
+            if (p.ocr) page.ocr = { ...p.ocr, rev: page.rev };
+            if (p.marks) page.marks = p.marks;
+            if (p.fields) page.fields = p.fields;
+            pages.push(page);
           }
-          const id = clash ? uid() : d.id;
+          const id = clash || trashedIds.has(d.id) ? uid() : d.id;
           const name = clash ? `${d.name} (restored)` : d.name;
-          const meta = { id, name, created: d.created, updated: d.updated, count: pages.length, thumb: pages[0].thumb };
+          const meta = metaOf({ id, name, created: d.created, updated: d.updated, pages, fields: d.fields || undefined });
           await DB.save(meta, { id, pages });
           if (!await DB.verify(id, pages.length)) throw new Error('could not be read back after saving');
           existing.add(id);
@@ -1144,10 +1944,18 @@
     const id = openSheet(
       '<h2>Settings</h2>' +
       '<label class="check"><input type="checkbox" id="stOffer"> Offer to save a PDF copy after each scan</label>' +
+      '<label class="check"><input type="checkbox" id="stOcr"> Read text of new scans automatically (on the phone)</label>' +
+      '<div class="row2"><button id="stSig">Draw a new signature</button></div>' +
       '<h3>Storage</h3><dl class="kv" id="stInfo"><dt>Checking…</dt><dd></dd></dl><p class="muted" id="stAdvice"></p>' +
       '<div class="row2"><button id="stDebug"></button><button id="stClose" class="primary">Close</button></div>');
     $('#stOffer').checked = getSet('offerCopy', '1') === '1';
     $('#stOffer').onchange = ev => setSet('offerCopy', ev.target.checked ? '1' : '0');
+    $('#stOcr').checked = getSet('autoOcr', '1') === '1';
+    $('#stOcr').onchange = ev => setSet('autoOcr', ev.target.checked ? '1' : '0');
+    $('#stSig').onclick = async () => {
+      const sig = await drawSignature();
+      if (sig) { try { await DB.putApp({ signature: sig }); toast('Signature saved'); } catch (e) { toast('Could not save: ' + errMsg(e)); } }
+    };
     $('#stDebug').textContent = window.DBG && window.DBG.on ? 'Hide debug panel' : 'Show debug panel';
     $('#stDebug').onclick = () => { if (window.DBG) window.DBG.toggle(); closeSheet(); };
     $('#stClose').onclick = closeSheet;
@@ -1191,6 +1999,33 @@
   $('#btnRestore').onclick = $('#lostRestore').onclick = () => $('#fileRestore').click();
   $('#lostDismiss').onclick = () => { setSet('docCount', '0'); $('#lostPanel').hidden = true; openLibrary(); };
   $('#btnSettings').onclick = openSettings;
+  $('#btnExpenses').onclick = openExpenses;
+  $('#trashRow').onclick = openTrash;
+  $('#libSearch').oninput = renderLibList;
+  $('#expBack').onclick = openLibrary;
+  $('#expMonth').onchange = $('#expKind').onchange = renderExpenses;
+  $('#expList').addEventListener('click', ev => { const r = ev.target.closest('.row'); if (r) editExpense(r.dataset.key); });
+  $('#expExport').onclick = openExpenseExport;
+  $('#expRead').onclick = async () => {
+    const ids = (S.expDocs || []).filter(m => !m.fields).map(m => m.id);
+    await readWithProgress(ids);
+    openExpenses();
+  };
+  $('#btnDetails').onclick = () => openDetails();
+  $('#signCancel').onclick = closeSign;
+  $('#signDone').onclick = applySign;
+  $('#sigRemove').onclick = removeSigns;
+  $('#sigNew').onclick = async () => {
+    const sig = await drawSignature(); if (!sig || !S.sign) return;
+    await DB.putApp({ signature: sig }).catch(e => dbg('save signature failed', e));
+    S.sign.sig = sig; $('#sigImg').src = await tint(sig, S.sign.color); layoutSign(true);
+  };
+  $('#sigColors').onclick = async ev => {
+    const b = ev.target.closest('[data-c]'); if (!b || !S.sign) return;
+    S.sign.color = b.dataset.c; setSet('sigColor', b.dataset.c);
+    document.querySelectorAll('#sigColors .chip').forEach(x => x.classList.toggle('on', x === b));
+    $('#sigImg').src = await tint(S.sign.sig, S.sign.color);
+  };
   $('#fileRestore').onchange = ev => {
     const f = ev.target.files[0]; ev.target.value = '';
     if (f) exclusive(restoreBackup, f);
@@ -1248,9 +2083,12 @@
   $('#btnAddPage').onclick = () => { S.queue = []; S.sessionAdded = 0; openCamera(); };
   $('#btnExport').onclick = openExport;
   $('#btnDeleteDoc').onclick = async () => {
-    if (!S.doc || !confirm('Delete this whole scan? This can’t be undone.')) return;
-    try { await DB.remove(S.doc.id); await noteDocCount(); } catch (e) { toast('Delete failed: ' + errMsg(e)); return; }
-    openLibrary();
+    if (!S.doc) return;
+    const id = S.doc.id, name = S.doc.name;
+    if (!S.doc.pages.length) { try { await DB.remove(id); } catch { /* nothing saved yet */ } openLibrary(); return; }
+    try { await trashDoc(id); } catch (e) { toast('Delete failed: ' + errMsg(e)); return; }
+    await openLibrary();
+    toast(`“${name}” moved to Recently Deleted`, 0, { label: 'Undo', run: async () => { if (await restoreTrashed(id, true)) openLibrary(); } });
   };
   $('#docName').onchange = async ev => {
     const v = ev.target.value.trim();
@@ -1264,6 +2102,7 @@
   $('#modal').addEventListener('click', ev => { if (ev.target.id === 'modal') closeSheet(); });
 
   window.addEventListener('resize', () => {
+    if (S.view === 'sign') { layoutSign(false); return; }
     const e = S.edit; if (!e) return;
     if (e.mode === 'crop') { layoutCrop(); drawCrop(); } else fitPreview();
   });

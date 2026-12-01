@@ -59,9 +59,29 @@ const CVOps = require('../cvops.js');
   console.log('heap before/after 105 filter runs (MB):', (h0/1048576).toFixed(0), (heap()/1048576).toFixed(0));
   if (heap() > h0) throw new Error('WASM heap grew: probable Mat leak');
 
+  // detectQuad returns a score and the strategy that won
+  const dq = CVOps.detectQuad(cv, buf, W, H);
+  console.log('detectQuad score', dq && dq.score, 'method', dq && dq.method);
+  if (!dq || dq.score < 0.5) throw new Error('detectQuad: weak result on a clean synthetic page');
+
+  // corner order must never cross, also for a page turned by ~45° (the old x+y / y−x sort failed here)
+  const diamond = [{ x: 300, y: 40 }, { x: 560, y: 220 }, { x: 310, y: 420 }, { x: 40, y: 230 }];
+  const ord = CVOps.orderPoints(diamond.slice().reverse());
+  const cross = (a, b, c, d) => { const o = (p, q, r) => Math.sign((q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x)); return o(a, b, c) !== o(a, b, d) && o(c, d, a) !== o(c, d, b); };
+  if (new Set(ord).size !== 4 || cross(ord[0], ord[1], ord[2], ord[3]) || cross(ord[1], ord[2], ord[3], ord[0])) throw new Error('orderPoints: crossed outline');
+  console.log('orderPoints 45°:', ord.map(p => p.x + ',' + p.y).join(' '));
+
+  // detection leak check: repeated detectQuad must not grow the WASM heap
+  for (let i = 0; i < 3; i++) CVOps.detectQuad(cv, buf, W, H);
+  const hd0 = heap();
+  for (let i = 0; i < 25; i++) CVOps.detectQuad(cv, buf, W, H);
+  console.log('heap before/after 25 detections (MB):', (hd0/1048576).toFixed(0), (heap()/1048576).toFixed(0));
+  if (heap() > hd0) throw new Error('WASM heap grew in detectQuad: probable Mat leak');
+
   // blank image => should not crash, expect null
   const blank = new Uint8ClampedArray(W*H*4).fill(128);
   console.log('blank ->', CVOps.detectCorners(cv, blank, W, H));
+  if (CVOps.detectCorners(cv, blank, W, H) !== null) throw new Error('blank image should give null');
   console.log('OK');
   process.exit(0);
 })().catch(e => { console.error('FAIL', e); process.exit(1); });

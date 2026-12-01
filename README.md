@@ -2,7 +2,7 @@
 
 A personal document scanner that runs as an installable web app (PWA) on an iPhone. Photograph a page, flatten and clean it up, collect pages into a scan, and export a PDF. Everything stays on the device. There is no backend, no account and no build step.
 
-> **Status:** Phases 1 and 2 are done (capture, crop, filters, multi-page, PDF export, local library). v2 work (`INSTRUCTIONS_v2.md`): tasks 1–3 done in release `scanner-v2` (camera preview fix + debug panel, backup/restore + data-loss protection, image export); `scanner-v3` adds the camera light (torch), tap-to-focus and the No Shadow / Clean / Vivid looks. Next: better edge detection, live scanning, rebrand to KamSkanner, then OCR (see [Roadmap](#9-roadmap)).
+> **Status:** Phases 1 and 2 are done (capture, crop, filters, multi-page, PDF export, local library). v2 (`scanner-v2`, `scanner-v3`): camera fix + debug panel, backup/restore + data-loss protection, image export, camera light, tap-to-focus, No Shadow / Clean / Vivid looks. **v4 (`scanner-v4`)**: multi-strategy edge detection (about 90% on the benchmark vs 55% before), Recently Deleted, offline OCR (Indonesian + English) with searchable PDFs, receipt/ticket fields + Expenses view and CSV export, smart names, library search, "Fit under N MB" PDF export, signatures. Next: live scanning, KamSkanner rebrand, folders (see [Roadmap](#9-roadmap)).
 
 ---
 
@@ -35,6 +35,7 @@ Decisions that should not be changed lightly:
 ├── app.js                  All app logic (UI, camera, storage, PDF, backup UI)
 ├── cvops.js                Image operations on OpenCV.js (detect, warp, filters)
 ├── backup.js               DOM-free: backup format, ZIP writer/reader, backup-nudge rule
+├── smart.js                DOM-free: receipt fields from OCR text, CSV, fit-to-size search, trash rules, signature geometry, PDF text layer
 ├── debug.js                On-screen debug panel (errors + camera status), loaded first
 ├── sw.js                   Service worker (offline cache)
 ├── manifest.webmanifest    PWA install metadata
@@ -42,16 +43,21 @@ Decisions that should not be changed lightly:
 ├── lib/
 │   ├── opencv.js           OpenCV.js 5.0.0 (npm: @techstark/opencv-js), ~13 MB, WASM embedded
 │   ├── jspdf.umd.min.js    jsPDF 4.2.1 (npm: jspdf)
-│   └── fflate.min.js       fflate 0.8.3 (npm: fflate, umd build); only used to inflate re-compressed backups
+│   ├── fflate.min.js       fflate 0.8.3 (npm: fflate, umd build); only used to inflate re-compressed backups
+│   └── ocr/                Tesseract.js 7.0.0 (tesseract.min.js, worker.min.js), core 7.0.0 (*-lstm.wasm.js: plain, SIMD,
+│                           relaxed SIMD; the worker picks one), language data eng + ind (tessdata 4.0.0_best_int, .gz)
 ├── tests/
 │   ├── test_ops.js         Node test for cvops.js (see Testing)
 │   ├── test_backup.js      Node test for backup.js (no install needed)
+│   ├── test_smart.js       Node test for smart.js, incl. the PDF text layer with the vendored jsPDF (no install needed)
+│   ├── edge_bench.js       Edge-detection benchmark: real ticket scans placed on generated surfaces, scored vs true corners
+│   ├── ocr_dump.js         Dev tool: OCR a folder with the vendored language data and print the receipt fields
 │   └── filter_preview.js   Dev tool: renders every look on a folder of photos into tests/out/ (needs sharp)
 ├── README.md               This file (developer documentation)
 └── CLAUDE.md               Short pointer for Claude Code
 ```
 
-Script load order in `index.html` matters: `debug.js` → `lib/jspdf.umd.min.js` → `lib/fflate.min.js` → `backup.js` → `cvops.js` → `app.js`. OpenCV is **not** in a script tag; `app.js` loads it lazily (see [OpenCV loading](#51-opencv-loading)).
+Script load order in `index.html` matters: `debug.js` → `lib/jspdf.umd.min.js` → `lib/fflate.min.js` → `backup.js` → `cvops.js` → `smart.js` → `app.js`. OpenCV and Tesseract are **not** in script tags; `app.js` loads them lazily (see [OpenCV loading](#76-opencv-loading) and [OCR](#77-ocr)).
 
 ---
 
@@ -67,8 +73,8 @@ Script load order in `index.html` matters: `debug.js` → `lib/jspdf.umd.min.js`
 The service worker caches files **cache-first**, so changed files will not show up on the phone until the cache name changes.
 
 1. Edit files.
-2. In `sw.js`, bump `const CACHE = 'scanner-v3'` to `scanner-v4`, and so on. Also update `APP_VERSION` at the top of `app.js` (it is written into backups and shown in Settings).
-3. If you add a file the app needs offline, add it to `SHELL` (or `BIG`) in `sw.js`.
+2. In `sw.js`, bump `const CACHE = 'scanner-v4'` to `scanner-v5`, and so on. Also update `APP_VERSION` at the top of `app.js` (it is written into backups and shown in Settings).
+3. If you add a file the app needs offline, add it to `SHELL` in `sw.js`. Big vendored engines go in `BIG` and live in the separate `LIBS` cache, which survives app updates; bump `LIBS` only when one of those files changes.
 4. Commit and push. Wait for the Pages deploy (about 1 minute).
 5. On the phone, open the app, close it fully (swipe away) and open it again. The new worker installs and takes over; one more reload may be needed.
 
@@ -89,6 +95,12 @@ node tests/test_ops.js
 Expected: corner error under about 3 px, every look prints a size, the shadow test reports white paper on both sides with dark ink, the WASM heap doesn't grow over 105 filter runs (Mat leak check), blank image gives `null`, and `OK` at the end.
 
 To judge looks by eye on real photos: `npm i --no-save sharp`, then `node tests/filter_preview.js examples --shadow` (the optional `--shadow` adds a synthetic shadow and warm tint first). It writes one comparison sheet per photo to `tests/out/` (gitignored). The `examples/` folder holds real scans with personal data and is gitignored too.
+
+`tests/test_smart.js` covers `smart.js`: amounts (`16.000`, `Rp 5.000,00`, `$4.99`…), dates (ISO, day-first, Indonesian/English month names), fuzzy labels for OCR slips (`lasuk` = Masuk, `luar` = Keluar), parking tickets in the real layout (made-up numbers), shop and USD receipts, CSV quoting/formula guard/totals, the fit-to-size search, trash expiry, signature rectangle rotation, and the invisible PDF text layer built with the vendored jsPDF. No install needed: `node tests/test_smart.js`.
+
+**Edge detection benchmark:** `node tests/edge_bench.js [--legacy] [--save]` (needs opencv-js and sharp). It places the cropped ticket scans from `examples/` (or synthetic tickets when that folder is missing) on 8 generated surfaces (wood, grey and white desk, dashboard, cloth, denim, a hand, tiles) with random size (6–45% of the frame), rotation, perspective, shadow, warm tint, glare, blur and noise, and counts a hit when every corner is within 3% of the diagonal. Current: about 89–93% for `detectQuad` vs 52–57% for the old detector (`--legacy`), depending on `SEED`. Hardest case: tiles (grout lines form perfect quads). It fails below 85%. `--save` writes the misses to `tests/out/edges/`. Real phone photos are still the best test: add raw (uncropped) photos to a folder and look at the results in the app (the debug panel logs the winning strategy and score).
+
+**OCR on the real tickets:** `node tests/ocr_dump.js examples` (needs `tesseract.js@7.0.0` and sharp). On the 11 November tickets all 11 give amount, exit date/time and place; about 1 s per ticket on a PC.
 
 `tests/test_backup.js` covers `backup.js` (file names, manifest build/parse and repair, nudge thresholds, CRC32, ZIP write/read including UTF-8 names, deflated ZIPs, truncated/corrupt files, full round trip). It needs nothing installed:
 ```bash
@@ -162,12 +174,30 @@ Pages view → ✎ → `startEdit(page.src, {pageIndex, corners, filter, rot, pa
 
 ### Export (PDF or images)
 Pages view → **Export** → sheet with **PDF | Images**, then:
-- PDF: page size (A4 / Letter / Fit to scan) and quality (High / Medium / Small).
+- PDF: page size (A4 / Letter / Fit to scan) and quality (High / Medium / Small / **Fit under a size…** with a number of MB, remembered in `scn_fitMB`). Fit: the size at each of 12 levels (2400 px q0.85 down to 600 px q0.30, `Smart.SIZE_LEVELS`) is estimated from the JPEG sizes, binary-searched (`Smart.fitSearch`), then the real PDF is built and, if still too big, the next level is tried. If even the smallest is too big, it says so and still offers that PDF. MB = 1,000,000 bytes (how upload forms count).
+- PDFs get an invisible text layer from the OCR words, so they are searchable and text can be selected (`Smart.pdfTextLayer`).
 - Images: JPG or PNG; quality for JPG (High = the stored `page.out` bytes untouched, Medium/Small = re-encoded with the PDF presets). PNG is decoded and re-encoded at full size (much larger).
 - Pages: all, or **Choose pages…** (thumbnail toggles). Applies to PDF too.
 
 → **Create** → **Share / Save**. Several images become `<Scan name>.zip` with `page-01.jpg`, … (numbered by their page number in the scan); a single image is shared directly, without a ZIP.
 Everything is built first and shared in a **second tap** on purpose: iOS requires `navigator.share()` to run right after a user tap, and building can take longer than iOS allows. Do not merge these into one step. The page viewer (tap a page) also has **Share page**, which shares `page.out` directly (no build step needed).
+
+### Recently Deleted
+- **Delete scan** marks the scan (`meta.deletedAt`) instead of deleting it; a toast offers **Undo**. A page's ✕ moves the page into its own one-page entry in Recently Deleted (`fromDoc`, `fromIndex`), saved and verified **before** it is removed from the scan.
+- Library → **Recently Deleted** (shown when not empty): **Put back** (a page goes back into its scan at its old position if that scan is still live, otherwise it becomes a scan of its own), **✕** delete for good, **Delete all now**. Entries older than `Smart.TRASH_DAYS` (30) are deleted for good when the library opens.
+- Trashed scans are hidden from the library, search, expenses and backups, but still count for loss detection (they are in the database).
+
+### Text (OCR), receipt fields and naming
+- When a scan opens (after a scan session, or a re-edit), pages made by v4+ (they carry `page.rev`) without text are read in the background if **Settings → Read text of new scans automatically** is on (default). A small "Reading text… 1 of 3" line shows under the name. It stops when the scan is left or the camera/editor opens. Older pages are read only on request (Details → Read text, Expenses → Read them).
+- After reading, `smart.js` works out receipt fields per page (`page.fields`) and for the whole scan (`doc.fields`). Typed-in fields (`manual: true`) are never overwritten. A scan with a default `Scan …` name is renamed, e.g. `Parking City Plaza 2026-08-13`, or `Parking 2026-08-13 – 2026-11-03 (3)` for a batch of tickets.
+- **Details** (pages view header): the receipt fields as a form (for a scan with several receipts, pick the page), the recognised text with **Copy text**.
+- **Search** (library, shown from 4 scans): matches name, place, date, plate, amount and the OCR text.
+
+### Expenses
+Library → **Expenses**. One row per receipt: a page of a scan holding several receipts (each page with an amount), otherwise the scan itself. Filter by month and type; the total per currency is shown. Tap a row to correct it (saved on the page or the scan). Rows missing an amount or date are shown in amber. Scans never read show a "N scans not read yet · Read them" banner. **Export**: a CSV (UTF-8 with BOM for Excel, a TOTAL row per currency, cells starting with `= + - @` are quoted against formula injection), or a ZIP with the CSV plus one PDF of the receipts in the same order.
+
+### Signatures
+Tap a page → **✍ Sign**. The first time, a drawing pad asks for the signature (kept in the `_app` record as a trimmed PNG; **Settings → Draw a new signature** replaces it). The sign screen shows the page with the signature in a dashed box: drag to move, the round handle resizes (proportions kept), **Black/Blue** ink, **New** redraws, **Remove all** re-makes the page from the original photo without signatures. **Done** burns the signature into `page.out` and records it as a mark (see Data model), so a later re-edit (re-made from the original photo) draws it again, rotated correctly if the page was rotated in between. Text positions don't change, so the OCR stays valid.
 
 ### Backup
 Library → **Backup** (or **Back up now** on the banner) → builds `KamSkanner-backup-YYYY-MM-DD-HHmm.zip` → **Save to Files** (second tap, same iOS rule). Only after the share succeeds is the backup recorded (`lastBackupAt` = the time the build started). ZIP layout:
@@ -196,7 +226,15 @@ Database `scanner`, version 1, two object stores (both `keyPath: 'id'`):
 
 **`docs`** holds metadata only (fast to list):
 ```js
-{ id, name, created, updated, count, thumb }   // thumb = data URL of page 1 (about 260 px JPEG)
+{ id, name, created, updated, count, thumb,     // thumb = data URL of page 1 (about 260 px JPEG)
+  fields,      // optional: receipt fields of the whole scan (see below)
+  receipts,    // optional: [{n, id, f}] when 2+ pages each have an amount (one expense per page)
+  text,        // optional: OCR text of all pages, max 6000 chars (search)
+  deletedAt, fromDoc, fromIndex }  // only for Recently Deleted entries
+```
+`meta` is always built by `metaOf(doc)` in app.js, so `receipts` and `text` stay in step with the pages.
+Receipt fields: `{kind:'parking'|'receipt'|'', place, date:'YYYY-MM-DD', time:'HH:MM', amount:number|null, currency, plate, vehicle, duration, auto?, manual?}`.
+```js
 ```
 
 **`data`** holds the heavy content, one record per scan:
@@ -214,16 +252,22 @@ Database `scanner`, version 1, two object stores (both `keyPath: 'id'`):
   rot,           // 0 | 90 | 180 | 270 (rotation already baked into `out`)
   out,           // Blob: final processed page, JPEG q0.88 (what the PDF is built from)
   w, h,          // pixel size of `out`
-  thumb          // data URL, about 260 px JPEG (used in the grid)
-}
+  thumb,         // data URL, about 260 px JPEG (used in the grid)
+  rev,           // v4+: changes whenever `out` changes (edit, rotate, sign); OCR results are tied to it
+  ocr,           // optional: { text, words:[{t, b:[x0,y0,x1,y1]}], rev, at }, boxes normalised 0..1 to `out`
+  fields,        // optional: receipt fields of this page
+  marks          // optional: signatures [{kind:'sig', img:'data:image/png;base64,…', x, y, w, h, rot}]
+}                // mark rectangle normalised to the page as it was at rotation `rot` (Smart.rotateRect maps it)
 ```
 
 Notes:
 - Both `src` and `out` are stored, so each page costs roughly 1 to 2 MB. This is deliberate (non-destructive editing).
-- Rotation from the grid (⟳) rotates `out` directly and increments `page.rot`. When re-editing, `rot` is re-applied to the freshly warped page, so rotation survives edits.
+- Rotation from the grid (⟳) rotates `out` directly and increments `page.rot` (OCR word boxes are rotated with it). When re-editing, `rot` is re-applied to the freshly warped page, so rotation survives edits.
 - The in-memory `S.doc` has the same shape as the saved data, plus the metadata fields.
 - The app calls `navigator.storage.persist()` at startup to reduce the chance iOS evicts the data.
-- App-level values live in a reserved record `{id:'_app', lastBackupAt, lastBackupScans, lastBackupPages}` in the **`data`** store (doc ids are base36 and never start with `_`). This avoided a DB version bump, which would break rolling back to older code (opening a DB with a lower version fails). The same values are mirrored in localStorage (`scn_lastBackupAt`, `scn_lastBackupCounts`); startup uses the newer of the two.
+- App-level values live in a reserved record `{id:'_app', lastBackupAt, lastBackupScans, lastBackupPages, signature}` in the **`data`** store (doc ids are base36 and never start with `_`). This avoided a DB version bump, which would break rolling back to older code (opening a DB with a lower version fails). The same values are mirrored in localStorage (`scn_lastBackupAt`, `scn_lastBackupCounts`); startup uses the newer of the two.
+- Background work (OCR) saves through `DB.update(id, fn)`: read and write in **one** IndexedDB transaction, and a result is only applied to a page whose `rev` still matches, so it can never overwrite an edit made meanwhile.
+- Backups (format 1, unchanged) also carry `fields` (scan and page), `ocr` and `marks`; `parseManifest` validates them and drops bad ones without losing the page. Older app versions ignore them.
 - **Schema changes:** bump the version in `indexedDB.open('scanner', N)` and handle it in `onupgradeneeded`. Adding fields to docs or pages does not need a version bump, but code must tolerate old records missing the field (for example, `p.rot || 0`).
 
 ---
@@ -236,10 +280,11 @@ All functions take OpenCV (`cv`) first, then RGBA bytes (`Uint8ClampedArray`), w
 
 | Function | Behaviour |
 |---|---|
-| `detectCorners(cv, rgba, w, h)` | Grayscale → blur → Canny → dilate → `findContours`. Picks the largest convex 4-point contour covering 15% to 98% of the image. Fallback: `minAreaRect` of the biggest contour (over 20%). Returns 4 normalised corners (TL, TR, BR, BL) or `null`. Intended for a downscaled image (about 600 px). |
+| `detectQuad(cv, rgba, w, h)` | Multi-strategy page detection (v4), on a ~600 px image, ~60 ms in Node. Candidates from Canny at three sensitivities (median-based, 40/120, 15/45; dilate + close), Otsu threshold, and a paper-colour mask (bright, saturation < 70). Each contour (≥ 3% of the frame) → convex hull → `approxPolyDP` at 1.5–8% → 4-point quad, else `minAreaRect` (small penalty). Score = edge support along each side (Sobel magnitude, mean and weakest side) 0.42 + brightness contrast across the sides 0.23 + fit to the contour 0.15 + size 0.2, minus: edges that continue past the corners (tile grout, table edges), 2+ corners on the photo border, very long shapes; angles outside 45–135° are rejected. The top 5 distinct candidates are refined (each corner hill-climbs to sit on edges) and re-scored. If a quad enclosing the winner scores within 0.12, the enclosing one wins (text blocks inside a faint page). Returns `{corners, score, method}` or `null` (score < 0.3). The app asks to check the corners below 0.45. |
+| `detectCorners(cv, rgba, w, h)` | `detectQuad(...).corners` or `null`. `detectCornersLegacy` is the v1–v3 detector, kept for the benchmark. |
 | `warp(cv, rgba, w, h, corners, maxDim)` | Perspective-transforms the quad to a rectangle. Output size comes from the longest opposite edges, capped so the longest side ≤ `maxDim` (never upscales). |
 | `filter(cv, rgba, w, h, name)` | Shadow removal (`noshadow`, `clean`, `vivid`) is background normalisation: per channel, shrink to ≤ 500 px, dilate with an ellipse of ~1/45 of the size (the paper grows over the ink, so text disappears), median blur, enlarge, then `divide(channel, background, 255)`. `noshadow`: on R, G, B, then levels 0–245 (paper to pure white). `clean`: on gray, then levels from the 0.5th percentile (capped at 120) to 225 with gamma 0.75 (photocopy look, faded thermal print turns dark). `vivid`: `noshadow` + levels 25–240, gamma 0.85, saturation × 1.45. `natural`: `convertScaleAbs(1.15, 6)`. `gray`: grayscale + min/max normalise. `bw`: grayscale → 3×3 blur → adaptive Gaussian threshold (block size ≈ min(w,h)/30, forced odd and ≥ 15; C = 12). Any other name returns a copy. |
-| `orderPoints(pts)` | Sorts 4 `{x,y}` points into TL, TR, BR, BL. |
+| `orderPoints(pts)` | Sorts 4 `{x,y}` points into TL, TR, BR, BL by angle around the centre (never crossed; the old x+y / y−x sort crossed for pages tilted near 45°). |
 
 ### 7.1b `backup.js`: `window.Backup` (also `module.exports` for Node)
 DOM-free; uses only `Blob`, `TextEncoder/Decoder`. Covered by `tests/test_backup.js`.
@@ -252,6 +297,21 @@ DOM-free; uses only `Blob`, `TextEncoder/Decoder`. Covered by `tests/test_backup
 | `createZipWriter()` | `add(path, Uint8Array/string/Blob)`, `finish()` → `Blob`. Stored entries, UTF-8 names. |
 | `readZip(blob)` / `entryData(blob, entry)` | Central-directory index (Map name → entry) / one entry's bytes, CRC-checked, inflated if deflated. No ZIP64. |
 | `backupFileName`, `safeName`, `pageFileName`, `crc32` | Helpers. |
+
+### 7.1d `smart.js`: `window.Smart` (also `module.exports` for Node)
+DOM-free, covered by `tests/test_smart.js`.
+
+| Function | Behaviour |
+|---|---|
+| `extractFields(text)` | Receipt fields from OCR text. Lines are cleaned of OCR junk, split into label/value (`:`, `+`, or label then number). Amount: best label rank wins (`Biaya Parkir` > `Grand Total`/`Total Bayar` > `Total`/`Jumlah` > `Biaya`/`Harga`…; last line wins within a rank); balance/change/cash/tax/subtotal lines never count; fallback the largest `Rp` figure. Date+time: exit/date line first, entry line last. Place: first meaningful top line that isn't a generic title (`Struk Parkir`, `Receipt`…), title-cased. Plate (Indonesian format), vehicle, duration. Labels match fuzzily (edit distance, dropped first letters). |
+| `parseAmount(s)` | `16.000`/`16,000` → 16000, `Rp 5.000,00` → 5000, `12.50` → 12.5. |
+| `smartName(f)`, `smartNameMulti(list)`, `isDefaultName(n)` | Names from fields. |
+| `expensesCSV(rows)`, `totalsByCurrency(rows)`, `formatAmount(n, cur)` | Expense export and display. |
+| `SIZE_LEVELS`, `fitSearch(levels, measure, target)` | Fit-under-size search (binary search, best level that fits). |
+| `pdfTextLayer(pdf, ocr, x, y, w, h)` | Invisible OCR text over a page image in a jsPDF document. |
+| `TRASH_DAYS`, `isTrashed`, `trashExpired`, `trashDaysLeft` | Recently Deleted rules. |
+| `rotateRect(r, k)`, `rotSteps(from, to)`, `validMark(m)` | Signature geometry. |
+| `wordsFromBlocks(blocks)` | Tesseract blocks → `[{t, b}]`. |
 
 ### 7.1c `debug.js`: `window.DBG`
 Always records `error`, `unhandledrejection`, `console.error/warn` (last 150 lines). The panel shows when the URL has `?debug=1`, after tapping the **Scans** title 5 times, or via **Settings → Show debug panel**. The choice is remembered in `scn_debug`, which matters because the installed app can't be opened with a URL parameter. It shows display-mode plus the camera status from `app.js` (`video.readyState`, size, `paused`, `play()` result, `#camError` computed display, track state and `getSettings()`, storage persisted), refreshed every 0.5 s. Taps pass through it; **Copy** puts everything on the clipboard so it can be pasted into a message. `DBG.log()` adds a line.
@@ -273,9 +333,14 @@ Always records `error`, `unhandledrejection`, `console.error/warn` (last 150 lin
 | Sharing | `shareFile(blob, name, type)` (Web Share, download fallback; returns true if done), `downloadBlob` |
 | Export | `openExport`, `syncExport`, `resetExport`, `makeExport`, `buildPdf(pages, size, qual, onProgress)`, `pageImage(page, fmt, qual)`, `offerPdfCopy` |
 | Backup | `exclusive(fn)`, `makeBackup`, `restoreBackup(file)`, `openSettings` |
+| Recently Deleted | `trashDoc`, `untrashDoc`, `trashPage(i)`, `restoreTrashed(id)`, `openTrash` |
+| OCR / fields | `loadOCR`, `ocrImage(blob)`, `ocrDocs(ids, onProgress, shouldStop, onlyNew)`, `refreshFields(id)`, `autoOcr(doc)`, `readWithProgress(ids)`, `openDetails(page)`, `metaOf(doc)` |
+| Expenses | `expenseEntries`, `openExpenses`, `renderExpenses`, `editExpense(key)`, `openExpenseExport` |
+| Signatures | `drawSignature` (pad), `openSign(i)`, `layoutSign`, `applySign`, `removeSigns`, `drawMarks(canvas, marks, rot)` |
+| PDF | `buildPdf(pages, size, qual)` (qual: key or `{maxDim, q}`), `buildPdfFit(pages, size, bytes)`, `pdfWithSavedQuality` |
 
 ### 7.3 Settings in `localStorage`
-Preferences (losing them is harmless): `scn_filter` (last filter used, default `natural`), `scn_pdfsize` (`a4`|`letter`|`fit`), `scn_pdfqual` (`high`|`med`|`low`, also used for JPG export), `scn_xkind` (`pdf`|`img`), `scn_imgfmt` (`jpg`|`png`), `scn_offerCopy` (`1` by default: offer a PDF copy after each scan), `scn_tipDismissed`, `scn_debug`, `scn_torch` (`1` = keep the camera light on whenever the camera is open).
+Preferences (losing them is harmless): `scn_autoOcr` (`1` default: read text of new scans), `scn_fitMB` (fit-under size, default 2), `scn_sigColor`, `scn_pdfqual` may now be `fit`, `scn_filter` (last filter used, default `natural`), `scn_pdfsize` (`a4`|`letter`|`fit`), `scn_pdfqual` (`high`|`med`|`low`, also used for JPG export), `scn_xkind` (`pdf`|`img`), `scn_imgfmt` (`jpg`|`png`), `scn_offerCopy` (`1` by default: offer a PDF copy after each scan), `scn_tipDismissed`, `scn_debug`, `scn_torch` (`1` = keep the camera light on whenever the camera is open).
 Data-safety markers: `scn_hadData`, `scn_docCount` (loss detection), `scn_lastBackupAt`, `scn_lastBackupCounts` (mirror of the `_app` record).
 
 ### 7.4 PDF export details (`buildPdf`)
@@ -286,14 +351,17 @@ Data-safety markers: `scn_hadData`, `scn_docCount` (loss detection), `scn_lastBa
 - Output goes through `navigator.share({files})`; if file sharing isn't supported it falls back to a download link.
 
 ### 7.5 Service worker (`sw.js`)
-- Install: precaches `SHELL` (must succeed) and `BIG` (OpenCV, best effort).
+- Install: precaches `SHELL` into `CACHE` (must succeed) and `BIG` (OpenCV + OCR engine and language data, best effort) into `LIBS`, skipping files already there. `LIBS` is kept across app updates, so a release doesn't re-download ~30 MB.
 - Fetch: same-origin GET only, **cache-first**, with the network as fallback (and new files are cached on first fetch). Offline navigation falls back to `index.html`.
-- Activate: deletes old caches and claims clients.
+- Activate: deletes every cache except `CACHE` and `LIBS`, and claims clients.
 
 ### 7.6 OpenCV loading
 `loadCV()` injects `<script src="lib/opencv.js">`. The 5.0 build exposes `window.cv` as a Promise (older builds expose an object with `onRuntimeInitialized`); both are handled, per the library README. The result is stored in `S.cv` (not resolved through a promise, because the cv object is thenable-like). It is warmed up when the camera opens and is first needed for auto-detect.
 
 ---
+
+### 7.7 OCR
+`loadOCR()` injects `lib/ocr/tesseract.min.js` and creates one worker for `ind+eng` with local `workerPath`/`corePath`/`langPath`, `workerBlobURL:false` (a plain same-origin worker, so the service worker can serve its files offline), `cacheMethod:'none'` (no second copy of the language data in IndexedDB) and `preserve_interword_spaces`. Pages are read at ≤ 2000 px. Nothing leaves the phone.
 
 ## 8. iOS / PWA gotchas (read before debugging)
 
@@ -307,6 +375,7 @@ Data-safety markers: `scn_hadData`, `scn_docCount` (loss detection), `scn_lastBa
 7. **`getUserMedia` needs HTTPS** (or localhost).
 8. **Service worker caching** (see Releasing an update). Forgetting to bump `CACHE` is the number one "my fix didn't deploy" cause.
 9. The code uses optional catch binding (`catch { }`), which iOS Safari supports. Check iOS support before using very new JS APIs.
+10. **OCR offline:** the language data and engine are cached on install (best effort) or on first use. Check on the phone that reading text works in airplane mode after one online launch; if not, the dedicated worker isn't controlled by the service worker on that iOS version.
 
 ---
 
@@ -314,17 +383,17 @@ Data-safety markers: `scn_hadData`, `scn_docCount` (loss detection), `scn_lastBa
 
 Planned order (from the original feature list):
 
-### Phase 3: OCR (Indonesian + English)
-- Use **Tesseract.js** (vendor it in `lib/ocr/`: worker script, core WASM, and `eng` + `ind` traineddata, preferably the "fast" models) so it works offline. Set `workerPath`, `corePath` and `langPath` explicitly to local files, and add them to `sw.js`.
-- Run OCR on `page.out` (downscale to about 2000 px for speed), language `ind+eng`. Show progress in the busy overlay; run per page, on demand ("Run OCR" in the pages view or the export sheet), not automatically during capture.
-- Store results on the page: `page.ocr = { text, words: [{text, bbox:{x0,y0,x1,y1}}], lang }`, and clear/redo it when the page is re-edited or rotated (the coordinates change).
-- **Text view:** a sheet showing the text in a selectable `<textarea>` with a Copy button. Note `body` has `user-select: none`; the textarea needs `user-select: text` (the `.docname` input already does this).
-- **Searchable PDF:** in `makePdf`, after `addImage`, place each word as invisible text. jsPDF supports `renderingMode: 'invisible'` in `pdf.text(word, x, y, { renderingMode: 'invisible' })`. Convert word boxes from image pixels to PDF points using the same scale as the image (`sc`) plus the centring offset, and set font size from the box height. Verify by opening the PDF and selecting or searching text. Non-Latin text isn't needed here (Indonesian and English are Latin script, so jsPDF's standard fonts are fine).
+### Done in v4
+- Phase 3 OCR (Tesseract.js vendored, `ind+eng`, searchable PDF text layer, text view with Copy).
+- From Phase 4: smart names, search across names/fields/OCR text.
+- Task 4 of `INSTRUCTIONS_v2.md`: multi-strategy edge detection with a benchmark (`detectFast` for live scanning is still to do).
+- Recently Deleted, receipt fields + Expenses + CSV export, fit-under-size PDF, signatures.
 
-### Phase 4: organisation and naming
-- **Smart name:** after OCR, offer the first meaningful line as the name (fallback stays `Scan YYYY-MM-DD HH.mm`).
-- **Folders:** add `folder` (string or id) to the `docs` metadata (no DB version bump needed if kept as a plain field), group the library by folder, and add move/rename/create actions. If folders need their own properties, add a `folders` store and bump the DB version.
-- **Search** across OCR text (a simple in-memory filter over `docs` plus OCR text is fine at personal scale).
+### Next
+- Task 5: live scanning (edge overlay, auto-capture, `detectFast` at ~360 px).
+- Task 6: KamSkanner rebrand.
+- Folders (`folder` field in `docs` metadata, no DB version bump needed).
+- Auto-rotate pages whose text is sideways (Tesseract can report orientation), so OCR works without turning the page by hand.
 
 ### Later ideas
 - (Now planned in `INSTRUCTIONS_v2.md` tasks 4–6: multi-strategy edge detection tuned on real photos, live overlay + auto-capture, KamSkanner rebrand.)
@@ -344,10 +413,11 @@ Planned order (from the original feature list):
 
 ## 11. Known limitations (current)
 
-- No OCR or text layer yet (Phase 3).
-- No folders, and the library is a flat list sorted by last change (Phase 4).
+- OCR can't read sideways or upside-down text: rotate the page upright (⟳) and it is read again.
+- Field extraction is rule-based: unusual receipts may need a correction in Details/Expenses.
+- No folders; the library is a flat list sorted by last change (search helps).
 - Backups are single ZIP files without ZIP64: at most 4 GB / 65,535 files (far beyond what an iPhone can build in memory anyway).
-- Edge detection is run after the shot, not live. It works best with a page on a contrasting surface; otherwise drag the corners.
+- Edge detection is run after the shot, not live. Low-contrast and patterned surfaces (tiles) are the hardest; drag the corners when the app asks you to check them.
 - The "Natural" filter is a simple contrast lift; use No Shadow / Clean for shadow removal. Hard-edged shadows can leave a faint halo.
 - Camera light and tap-to-focus depend on what iOS Safari exposes to web apps (`getCapabilities()`): the 💡 Light button is hidden when `torch` isn't available, and a focus tap only shows the ring when neither `focusMode` nor `pointsOfInterest` is. The debug panel's `caps:` line shows what the phone reports.
 - No in-app PDF preview; use the pages grid (tap a page to view it full size). iOS can't reliably embed multi-page PDFs in a page.

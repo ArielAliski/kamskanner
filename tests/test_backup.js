@@ -165,6 +165,28 @@ const sampleEntries = () => [
     assert.deepStrictEqual(Buffer.from(src), Buffer.from(await entries[0].pages[0].src.arrayBuffer()));
   });
 
+  await test('OCR text, signatures and receipt fields survive a backup; bad ones are dropped', () => {
+    const entries = sampleEntries();
+    const sig = { kind: 'sig', img: 'data:image/png;base64,iVBORw0KGgo=', x: 0.5, y: 0.8, w: 0.3, h: 0.1, rot: 90 };
+    entries[0].meta.fields = { kind: 'parking', place: 'City Plaza', date: '2026-08-13', time: '17:40', amount: 16000, currency: 'IDR', manual: true, evil: '<x>' };
+    entries[0].pages[0].ocr = { text: 'Struk Parkir', words: [{ t: 'Struk', b: [0.1, 0.1, 0.3, 0.15] }, { t: 'bad', b: [0, 0, 9, 1] }], rev: 'r1', at: 7 };
+    entries[0].pages[0].marks = [sig, { kind: 'sig', img: 'javascript:alert(1)', x: 0, y: 0, w: 1, h: 1 }];
+    entries[0].pages[0].fields = { kind: 'parking', amount: 9000, currency: 'IDR', date: '2026-09-17' };
+    const { manifest } = B.planBackup(entries, { now: 5 });
+    const plan = B.parseManifest(JSON.parse(JSON.stringify(manifest)));
+    const d = plan.docs[0], p = d.pages[0];
+    assert.strictEqual(d.fields.amount, 16000);
+    assert.strictEqual(d.fields.place, 'City Plaza');
+    assert.strictEqual(d.fields.manual, true);
+    assert.ok(!('evil' in d.fields));
+    assert.strictEqual(p.ocr.text, 'Struk Parkir');
+    assert.deepStrictEqual(p.ocr.words, [{ t: 'Struk', b: [0.1, 0.1, 0.3, 0.15] }]);
+    assert.deepStrictEqual(p.marks, [sig]);
+    assert.strictEqual(p.fields.amount, 9000);
+    assert.strictEqual(p.fields.date, '2026-09-17');
+    assert.ok(!plan.docs[1].fields && !plan.docs[1].pages[0].ocr && !plan.docs[1].pages[0].marks);
+  });
+
   console.log(failed ? `${failed} FAILED` : 'OK');
   process.exit(failed ? 1 : 0);
 })();

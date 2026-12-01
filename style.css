@@ -144,3 +144,45 @@ input, select { font: inherit; }
 #debugPanel .dbtns { display: flex; gap: 6px; align-items: center; }
 #debugPanel .dbtns b { flex: 1; color: #fff; }
 #debugPanel button { font-size: 12px; padding: 4px 8px; background: #334155; color: #fff; border-radius: 6px; }
+
+/* v4: search, recently deleted, details, expenses, signatures */
+.search { display: block; width: 100%; margin: 2px 0 10px; padding: 10px 14px; border: 1px solid var(--line); border-radius: 12px;
+  background: var(--card); -webkit-user-select: text; user-select: text; -webkit-appearance: none; appearance: none; }
+.empty.small { padding: 24px 20px; }
+.trashrow { margin-top: 14px; background: transparent; border: 1px dashed var(--line); }
+.trashrow .ticon { width: 52px; text-align: center; font-size: 24px; flex: none; }
+.trashrow .count { color: var(--muted); font-weight: 600; }
+.trrow { background: #f8fafc; gap: 8px; }
+.trrow img { width: 40px; height: 52px; }
+.trrow button { flex: none; padding: 8px 10px; font-size: 14px; }
+.libbtns button { min-width: 0; }
+.barbtns { display: flex; gap: 8px; }
+.bar .title { font-weight: 700; font-size: 18px; }
+.ocrstatus { margin: -4px 14px 8px; font-size: 13px; color: var(--muted); }
+.sheet input, .sheet textarea { font: inherit; display: block; width: 100%; margin-top: 4px; padding: 10px; border-radius: 10px;
+  border: 1px solid var(--line); background: #fff; color: var(--text); -webkit-user-select: text; user-select: text; }
+.form2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0 10px; }
+.form2 .wide { grid-column: 1 / -1; }
+.ocrtext { min-height: 160px; font: 13px/1.4 ui-monospace, Menlo, monospace !important; white-space: pre; }
+.inrow { display: flex; align-items: center; gap: 8px; color: var(--text); }
+.inrow input { width: 110px !important; display: inline-block !important; }
+.sheet .list { margin-bottom: 12px; }
+.sheet .banner { margin-bottom: 8px; }
+.expfilters { display: flex; gap: 8px; padding: 0 14px 8px; }
+.expfilters select { flex: 1; min-width: 0; padding: 9px; border-radius: 10px; border: 1px solid var(--line); background: var(--card); color: var(--text); }
+.expsum { padding: 0 16px 10px; font-weight: 700; }
+.exprow .amt { font-weight: 700; white-space: nowrap; }
+.exprow.warn .amt { color: #b45309; }
+.muted { color: var(--muted); }
+.small { font-size: 13px; }
+.center { text-align: center; }
+#toast.act { display: flex; align-items: center; gap: 12px; pointer-events: auto; }
+#toast button { background: none; color: #93c5fd; font-weight: 700; padding: 4px 6px; flex: none; }
+#busyStop { margin-top: 6px; }
+.pad { display: block; width: 100%; height: 200px; background: #fff; border: 1px dashed #94a3b8; border-radius: 12px; touch-action: none; margin-bottom: 10px; }
+#signStage { position: relative; flex: 1; min-height: 0; overflow: hidden; }
+#signPage { position: absolute; background: #fff; box-shadow: 0 4px 24px rgba(0,0,0,.5); }
+#sigBox { position: absolute; border: 2px dashed #38bdf8; border-radius: 6px; touch-action: none; cursor: move; }
+#sigImg { width: 100%; height: 100%; display: block; pointer-events: none; }
+.sighandle { position: absolute; right: -14px; bottom: -14px; width: 28px; height: 28px; border-radius: 50%; background: #38bdf8;
+  border: 3px solid #fff; box-shadow: 0 1px 4px rgba(0,0,0,.4); }

@@ -16,7 +16,7 @@
 <body>
 
 <div id="toast" role="status"></div>
-<div id="busy" hidden><div class="spinner"></div><div id="busyText">Working…</div></div>
+<div id="busy" hidden><div class="spinner"></div><div id="busyText">Working…</div><button id="busyStop" class="ghost" hidden>Stop</button></div>
 
 <!-- LIBRARY -->
 <section id="view-library" class="view">
@@ -38,12 +38,16 @@
       <span id="backupBannerText"></span>
       <button id="bannerBackup" class="primary">Back up now</button>
     </div>
+    <input id="libSearch" class="search" type="search" placeholder="Search scans and receipts" autocomplete="off" hidden>
     <div id="docList" class="list"></div>
+    <div id="noMatch" class="empty small" hidden>Nothing matches.</div>
     <div id="emptyLib" class="empty" hidden>No scans yet.<br>Tap “＋ Scan” to start.</div>
+    <button id="trashRow" class="row trashrow" hidden><span class="ticon">🗑</span><div class="meta"><div class="name">Recently Deleted</div></div><span id="trashCount" class="count"></span><span class="chev">›</span></button>
   </div>
   <div class="libfoot">
     <div id="lastBackup" class="lastbackup"></div>
     <div class="libbtns">
+      <button id="btnExpenses">Expenses</button>
       <button id="btnBackup">Backup</button>
       <button id="btnRestore">Restore</button>
       <button id="btnSettings" aria-label="Settings and storage">Settings</button>
@@ -103,15 +107,54 @@
 <section id="view-pages" class="view" hidden>
   <header class="bar">
     <button id="pagesBack" class="link">‹ Scans</button>
-    <button id="btnExport" class="primary">Export</button>
+    <div class="barbtns"><button id="btnDetails">Details</button><button id="btnExport" class="primary">Export</button></div>
   </header>
   <input id="docName" class="docname" type="text" autocomplete="off" aria-label="Scan name">
+  <div id="ocrStatus" class="ocrstatus" hidden></div>
   <div class="scroll">
     <div id="pageGrid" class="grid"></div>
   </div>
   <div class="bottombar">
     <button id="btnAddPage" class="primary">＋ Add page</button>
     <button id="btnDeleteDoc" class="danger">Delete scan</button>
+  </div>
+</section>
+
+<!-- EXPENSES -->
+<section id="view-expenses" class="view" hidden>
+  <header class="bar">
+    <button id="expBack" class="link">‹ Scans</button>
+    <div class="title">Expenses</div>
+    <button id="expExport" class="primary">Export</button>
+  </header>
+  <div class="expfilters">
+    <select id="expMonth" aria-label="Month"></select>
+    <select id="expKind" aria-label="Type"><option value="all">All types</option><option value="parking">Parking</option><option value="receipt">Receipts</option></select>
+  </div>
+  <div id="expSummary" class="expsum"></div>
+  <div class="scroll">
+    <div id="expUnread" class="banner" hidden><span id="expUnreadText"></span><button id="expRead" class="primary">Read them</button></div>
+    <div id="expList" class="list"></div>
+    <div id="expEmpty" class="empty" hidden></div>
+    <p class="muted small center">Dates, amounts and places are read from the scans on this phone. Tap a receipt to correct it.</p>
+  </div>
+</section>
+
+<!-- SIGN (place a signature on a page) -->
+<section id="view-sign" class="view dark" hidden>
+  <header class="bar dark">
+    <button id="signCancel" class="ghost">Cancel</button>
+    <div class="title">Drag to place</div>
+    <button id="signDone" class="primary">Done</button>
+  </header>
+  <div id="signStage">
+    <img id="signPage" alt="">
+    <div id="sigBox"><img id="sigImg" alt=""><span class="sighandle" aria-label="Resize"></span></div>
+  </div>
+  <div class="tools">
+    <button id="sigNew" class="ghost">New</button>
+    <div id="sigColors" class="chips"><button class="chip" data-c="#111111">Black</button><button class="chip" data-c="#1d3fbb">Blue</button></div>
+    <button id="sigRemove" class="ghost" hidden>Remove all</button>
   </div>
 </section>
 
@@ -127,6 +170,7 @@
 <script src="lib/fflate.min.js"></script>
 <script src="backup.js"></script>
 <script src="cvops.js"></script>
+<script src="smart.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

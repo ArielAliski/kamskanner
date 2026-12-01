@@ -62,10 +62,17 @@
           files.push({ path: src, doc: di, page: pi, kind: 'src' });
         }
         pageCount++;
-        return { id: p.id, corners: p.corners || null, filter: p.filter || 'original', rot: p.rot || 0,
+        const entry = { id: p.id, corners: p.corners || null, filter: p.filter || 'original', rot: p.rot || 0,
           w: p.w || 0, h: p.h || 0, out, src };
+        // Optional extras (v4): recognised text and signature marks. Older apps ignore them.
+        if (p.ocr && typeof p.ocr.text === 'string') entry.ocr = { text: p.ocr.text, words: p.ocr.words || [], at: p.ocr.at || 0 };
+        if (Array.isArray(p.marks) && p.marks.length) entry.marks = p.marks;
+        if (p.fields) entry.fields = p.fields;
+        return entry;
       });
-      return { id: m.id, name: m.name, created: m.created, updated: m.updated, pages };
+      const doc = { id: m.id, name: m.name, created: m.created, updated: m.updated, pages };
+      if (m.fields) doc.fields = m.fields;
+      return doc;
     });
     const manifest = {
       format: FORMAT, app: 'KamSkanner', appVersion: opts.appVersion || '',
@@ -79,6 +86,30 @@
   function validCorners(c) {
     return Array.isArray(c) && c.length === 4 && c.every(p => Array.isArray(p) && p.length === 2 &&
       p.every(v => typeof v === 'number' && isFinite(v) && v >= 0 && v <= 1));
+  }
+
+  // Recognised text of a page: keep only well-formed words; anything odd drops the extra, never the page.
+  function cleanOcr(o) {
+    if (!o || typeof o !== 'object' || typeof o.text !== 'string') return null;
+    const words = Array.isArray(o.words) ? o.words.filter(w => w && typeof w.t === 'string' && Array.isArray(w.b) && w.b.length === 4 &&
+      w.b.every(v => typeof v === 'number' && isFinite(v) && v >= -0.01 && v <= 1.01)).slice(0, 20000) : [];
+    return { text: o.text.slice(0, 200000), words, at: Number(o.at) || 0 };
+  }
+  // A signature placed on a page (see app.js): a PNG data URL plus a normalised rectangle.
+  function validMark(m) {
+    return !!m && m.kind === 'sig' && typeof m.img === 'string' && /^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(m.img) &&
+      m.img.length < 3e6 && ['x', 'y', 'w', 'h'].every(k => typeof m[k] === 'number' && isFinite(m[k]) && m[k] >= -0.5 && m[k] <= 1.5) &&
+      m.w > 0 && m.h > 0 && [0, 90, 180, 270].includes(m.rot || 0);
+  }
+  // Receipt fields of a scan: only known keys with the right types.
+  function cleanFields(f) {
+    if (!f || typeof f !== 'object') return null;
+    const out = {};
+    for (const k of ['kind', 'place', 'date', 'time', 'currency', 'plate', 'vehicle', 'duration']) out[k] = typeof f[k] === 'string' ? f[k].slice(0, 200) : '';
+    out.amount = typeof f.amount === 'number' && isFinite(f.amount) ? f.amount : null;
+    if (f.manual === true) out.manual = true;
+    if (f.auto === true) out.auto = true;
+    return out;
   }
 
   /* Validate a parsed backup.json. `hasFile(path)` says whether the ZIP contains a path.
@@ -101,22 +132,32 @@
       for (const p of d.pages) {
         if (!p || typeof p.out !== 'string' || !hasFile(p.out)) { bad = 'missing page image'; break; }
         const src = typeof p.src === 'string' && hasFile(p.src) ? p.src : null;
-        pages.push({
+        const page = {
           id: typeof p.id === 'string' && p.id ? p.id : null,
           corners: src && validCorners(p.corners) ? p.corners : [[0, 0], [1, 0], [1, 1], [0, 1]],
           filter: src && FILTERS.includes(p.filter) ? p.filter : 'original',
           rot: src && [0, 90, 180, 270].includes(p.rot) ? p.rot : 0,
           w: Number(p.w) || 0, h: Number(p.h) || 0,
           out: p.out, src,
-        });
+        };
+        const ocr = cleanOcr(p.ocr);
+        if (ocr) page.ocr = ocr;
+        const marks = Array.isArray(p.marks) ? p.marks.filter(validMark) : [];
+        if (marks.length) page.marks = marks;
+        const pf = cleanFields(p.fields);
+        if (pf) page.fields = pf;
+        pages.push(page);
       }
       if (bad) { problems.push({ name, reason: bad }); continue; }
       const now = Date.now();
-      docs.push({
+      const doc = {
         id: d.id, name,
         created: Number(d.created) || now, updated: Number(d.updated) || Number(d.created) || now,
         pages,
-      });
+      };
+      const fields = cleanFields(d.fields);
+      if (fields) doc.fields = fields;
+      docs.push(doc);
     }
     return { created: Number(obj.created) || 0, appVersion: obj.appVersion || '', docs, problems };
   }
